@@ -6,13 +6,16 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import {
   compileDiagram,
+  convertComposeToWirepulse,
   convertMermaidToWirepulse,
   extractSourceFromSvg,
   generateWirepulseFromSnapshot,
   handleMcpRequest,
+  isDockerComposeSource,
   isMermaidSource,
   layoutDiagram,
   parseDiagram,
+  parseDockerCompose,
   parseGitHubRepoRef,
   renderSvg,
   startStudioServer,
@@ -130,7 +133,7 @@ mid -> bot
 });
 
 describe("renderSvg & validateSvg", () => {
-  it("compiles all 6 built-in templates into GitHub-CSP-safe zero-JS animated SVGs", () => {
+  it("compiles all built-in templates into GitHub-CSP-safe zero-JS animated SVGs", () => {
     for (const tpl of TEMPLATES) {
       const { svg, errors, validation } = compileDiagram(tpl.source);
       assert.equal(errors.length, 0, `Template "${tpl.id}" had parse errors`);
@@ -141,9 +144,13 @@ describe("renderSvg & validateSvg", () => {
     }
   });
 
-  for (const { theme, background, foreground } of [
-    { theme: "catppuccin", background: "#1e1e2e", foreground: "#cdd6f4" },
-    { theme: "nord", background: "#2e3440", foreground: "#eceff4" },
+  for (const { theme, mode, background, foreground } of [
+    { theme: "catppuccin", mode: "dark", background: "#1e1e2e", foreground: "#cdd6f4" },
+    { theme: "nord", mode: "dark", background: "#2e3440", foreground: "#eceff4" },
+    { theme: "gruvbox", mode: "dark", background: "#282828", foreground: "#ebdbb2" },
+    { theme: "solarized", mode: "light", background: "#fdf6e3", foreground: "#073642" },
+    { theme: "dracula", mode: "dark", background: "#282a36", foreground: "#f8f8f2" },
+    { theme: "tokyo-night", mode: "dark", background: "#1a1b26", foreground: "#c0caf5" },
   ]) {
     it(`compiles a GitHub-CSP-safe diagram with the ${theme} palette`, () => {
       const source = `
@@ -159,7 +166,8 @@ a -> b
       const { svg, validation } = compileDiagram(source);
       assert.ok(svg.includes(`--wp-bg: ${background};`));
       assert.ok(svg.includes(`--wp-text: ${foreground};`));
-      assert.ok(svg.includes("color-scheme: dark;"));
+      assert.ok(svg.includes(`color-scheme: ${mode};`));
+      assert.equal(validation.valid, true);
       assert.equal(validation.githubSafe, true);
     });
   }
@@ -198,6 +206,8 @@ describe("Studio HTTP server", () => {
       assert.equal(htmlRes.status, 200);
       const html = await htmlRes.text();
       assert.ok(html.includes("wirepulse studio"));
+      assert.ok(html.includes("e.key === 'Escape'"));
+      assert.ok(html.includes("(e.metaKey || e.ctrlKey) && e.key === 'Enter'"));
 
       const healthRes = await fetch(`${studio.url}/api/health`);
       const health = (await healthRes.json()) as { ok: boolean };
@@ -315,6 +325,21 @@ describe("Repo analyzer", () => {
 });
 
 describe("CLI end-to-end", () => {
+  it("initializes a FastAPI stack with its proxy, data stores and worker", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wirepulse-fastapi-"));
+    try {
+      const file = path.join(dir, "fastapi.wp");
+      const cli = path.resolve(process.cwd(), "dist", "cli.js");
+      execFileSync(process.execPath, [cli, "init", file, "--template", "fastapi"]);
+      const source = fs.readFileSync(file, "utf8");
+      for (const label of ["Nginx", "FastAPI", "PostgreSQL", "Redis", "Celery Worker"]) {
+        assert.ok(source.includes(label), `Missing ${label}`);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("runs init, import, build, build --light-dark, and validate successfully", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wirepulse-cli-"));
     const cliPath = path.resolve(process.cwd(), "dist", "cli.js");
@@ -408,5 +433,137 @@ describe("Self-contained SVGs & MCP server (v0.4.0)", () => {
     });
     const wpText = (extractRes?.result as { content: Array<{ text: string }> }).content[0].text;
     assert.ok(wpText.includes("title: MCP Test"));
+  });
+
+  it("returns isError and skips writing outPath when compile_diagram hits parse errors", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wp-mcp-err-"));
+    const outFile = path.join(tmpDir, "should-not-exist.svg");
+    try {
+      const res = handleMcpRequest({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "compile_diagram",
+          arguments: { source: "not valid syntax line\n", outPath: outFile },
+        },
+      });
+      const result = res?.result as { isError?: boolean; content: Array<{ text: string }> };
+      assert.equal(result.isError, true);
+      assert.ok(result.content[0].text.includes("Line 1:"));
+      assert.equal(fs.existsSync(outFile), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles MCP get_template for a valid ID and an unknown ID", () => {
+    const listRes = handleMcpRequest({ jsonrpc: "2.0", id: 6, method: "tools/list" });
+    const tools = (listRes?.result as { tools: Array<{ name: string }> }).tools;
+    assert.ok(tools.some((t) => t.name === "get_template"));
+
+    const okRes = handleMcpRequest({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "get_template", arguments: { id: TEMPLATES[0].id } },
+    });
+    const okResult = okRes?.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(okResult.isError, undefined);
+    assert.equal(okResult.content[0].text, TEMPLATES[0].source);
+
+    const missingRes = handleMcpRequest({
+      jsonrpc: "2.0",
+      id: 8,
+      method: "tools/call",
+      params: { name: "get_template", arguments: { id: "does-not-exist" } },
+    });
+    const missingResult = missingRes?.result as { isError?: boolean; content: Array<{ text: string }> };
+    assert.equal(missingResult.isError, true);
+    assert.ok(missingResult.content[0].text.includes("does-not-exist"));
+    assert.ok(missingResult.content[0].text.includes(TEMPLATES[0].id));
+  });
+});
+
+describe("Docker Compose importer & stack-card preset (v0.5.0)", () => {
+  it("detects and converts Docker Compose YAML into a GitHub-CSP-safe animated SVG", () => {
+    const compose = `
+services:
+  gateway:
+    image: nginx:alpine
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+  api:
+    image: python:3.12-slim
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_started
+  cache:
+    image: redis:7-alpine
+  db:
+    image: postgres:16-alpine
+`;
+    assert.equal(isDockerComposeSource(compose), true);
+    assert.equal(isDockerComposeSource("flowchart LR\n  A --> B"), false);
+
+    const services = parseDockerCompose(compose);
+    const apiSvc = services.find((s) => s.name === "api")!;
+    assert.deepEqual(apiSvc.dependsOn, ["db", "cache"]);
+
+    const wp = convertComposeToWirepulse(compose, { title: "Demo Stack" });
+    assert.ok(wp.includes("title: Demo Stack"));
+    assert.ok(wp.includes("node gateway"));
+    assert.ok(wp.includes("node db"));
+    assert.ok(wp.includes("api -> db"));
+    assert.ok(wp.includes("api -> cache"));
+    assert.ok(!wp.includes("condition"));
+    assert.ok(!wp.includes("restart"));
+
+    const compiled = compileDiagram(wp);
+    assert.equal(compiled.errors.length, 0);
+    assert.equal(compiled.validation.githubSafe, true);
+  });
+
+  it("does not fabricate edges when Docker Compose services omit depends_on", () => {
+    const compose = `
+services:
+  postgres:
+    image: postgres:16
+  redis:
+    image: redis:7
+  worker:
+    image: node:22
+`;
+    const wp = convertComposeToWirepulse(compose);
+    assert.ok(!wp.includes("->"));
+    const compiled = compileDiagram(wp);
+    assert.equal(compiled.errors.length, 0);
+    assert.equal(compiled.validation.githubSafe, true);
+  });
+
+  it("generates a compact profile stack-card preset from a repo snapshot", () => {
+    const wp = generateWirepulseFromSnapshot(
+      {
+        name: "my-stack",
+        description: "Full-stack TypeScript app",
+        files: ["package.json", ".github/workflows/ci.yml", "Dockerfile"],
+        packageJson: {
+          name: "my-stack",
+          dependencies: { next: "15.0.0", pg: "8.0.0", redis: "4.0.0", openai: "4.0.0" },
+        },
+      },
+      { preset: "stack-card" }
+    );
+    assert.ok(wp.includes("title: my-stack — Tech Stack"));
+    assert.ok(wp.includes('group stack "Stack Overview"'));
+    const compiled = compileDiagram(wp);
+    assert.equal(compiled.errors.length, 0);
+    assert.equal(compiled.validation.githubSafe, true);
   });
 });

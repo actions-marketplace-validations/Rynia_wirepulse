@@ -6,7 +6,11 @@ export type ThemeName =
   | "linear"
   | "terminal"
   | "catppuccin"
-  | "nord";
+  | "nord"
+  | "gruvbox"
+  | "solarized"
+  | "dracula"
+  | "tokyo-night";
 
 export type AccentColor =
   | "cyan"

@@ -2,6 +2,28 @@
 
 All notable changes to `wirepulse` will be documented in this file.
 
+## [0.5.1] - 2026-12-22
+
+### Added
+- **Official MCP Registry Metadata:** Added `mcpName` (`io.github.Rynia/wirepulse`) to `package.json` and a `server.json` manifest targeting `npx wirepulse@0.5.1 mcp` so `wirepulse` can be listed in the Official MCP Registry.
+
+### Fixed
+- **MCP `compile_diagram` Error Guard:** Returns `isError: true` with line-numbered parse errors and skips writing `outPath` when input fails to parse.
+- **Docker Compose Importer Reliability:** Properly ignores nested keys (`condition`, `restart`) in long-form `depends_on` blocks and no longer fabricates sequential edges when services omit `depends_on`.
+- **CI Alignment:** CI workflow now runs `npm run contrib:check` directly to match local contributor verification.
+
+## [0.5.0] - 2026-12-22
+
+### Added
+- **Docker Compose Importer (`wirepulse import compose.yaml`):** Zero-dependency YAML importer converting `services`, `image`, `depends_on`, and `ports` into clean `.wp` diagrams and CSP-safe animated SVGs.
+- **Profile / README Stack Card Preset (`wirepulse repo . --preset stack-card`):** Generates a compact, single-group animated tech stack card ready for GitHub profile READMEs.
+- **Safe `?svg=` Studio Loader & Clickable Edit Links:** Load embedded `.wp` source directly from allowlisted GitHub raw URLs (`raw.githubusercontent.com` / `gist.githubusercontent.com`) without ever injecting raw SVG into the DOM. Copy README snippets now include a clickable `[Edit this diagram in wirepulse]` link.
+- **Contributor Engine (`npm run contrib:check` & Lane Issue Templates):** One-command verification of zero runtime dependencies, build/tests, and CSP safety across every template × theme pair, plus structured `lane:icon`, `lane:theme`, and `lane:importer` GitHub issue templates.
+- **Community Contributions Merged:**
+  - **Gruvbox Dark & Solarized Light themes** (PR #15 by `@Pybsama`)
+  - **FastAPI stack template** (PR #16 by `@shiwng`)
+  - **Dracula & Tokyo Night themes** (PR #17 by `@shiwng`)
+
 ## [0.4.0] - 2026-12-11
 
 ### Added

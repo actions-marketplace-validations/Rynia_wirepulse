@@ -10,6 +10,7 @@
 [![Node.js >= 20](https://img.shields.io/badge/node-%3E%3D20-brightgreen.svg)](https://nodejs.org)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-success.svg)](#why-wirepulse)
 [![GitHub CSP Safe](https://img.shields.io/badge/GitHub%20CSP-Safe%20(0%20scripts)-22d3ee.svg)](#github-readme-csp-safety)
+[![Glama MCP Server](https://glama.ai/mcp/servers/Rynia/wirepulse/badges/score.svg)](https://glama.ai/mcp/servers/Rynia/wirepulse)
 
 ![AI Coding Agent & MCP Runtime — generated with wirepulse](./examples/ai-agent-mcp.svg)
 
@@ -51,15 +52,53 @@ npx wirepulse repo Rynia/wirepulse -o docs/architecture.svg
 
 `wirepulse` automatically detects frontend frameworks, API servers, AI/LLM SDKs, databases (PostgreSQL, Supabase, SQLite, MongoDB), Redis, Kafka/queues, Docker, and CI pipelines — wiring them into a clean, editable animated SVG!
 
----
-
-## ✨ Already Have a Mermaid Diagram? Upgrade It in 1 Command
-
-Paste any existing Mermaid `flowchart` into the [**Live Web Studio**](https://rynia.github.io/wirepulse/) (`✨ Import Mermaid`) — or convert it right from your terminal:
+For a compact GitHub profile/README tech stack card, use the `stack-card` preset:
 
 ```bash
-# Convert Mermaid (.mmd) → editable .wp with auto-inferred icons & colors
+npx wirepulse repo . -o docs/stack.svg --preset stack-card
+```
+
+---
+
+## Let Your AI Agent Draw Your Architecture (MCP Server)
+
+`wirepulse` ships with a **zero-dependency stdio MCP server** (`npx -y wirepulse mcp`):
+
+### Claude Code
+```bash
+claude mcp add wirepulse -- npx -y wirepulse mcp
+```
+
+### Cursor / Windsurf / Antigravity (`mcp.json`)
+```json
+{
+  "mcpServers": {
+    "wirepulse": {
+      "command": "npx",
+      "args": ["-y", "wirepulse", "mcp"]
+    }
+  }
+}
+```
+
+### Recommended `AGENTS.md` snippet
+```md
+When asked to document or diagram this repository's architecture:
+1. Use the `wirepulse` MCP tools to compile a `.wp` source into a GitHub-CSP-safe SVG.
+2. Validate the generated SVG (`githubSafe: true`) and commit it to `docs/architecture.svg`.
+3. Keep the embedded `.wp` source intact so future updates can run `npx wirepulse extract`.
+```
+
+---
+
+## ✨ Upgrade Mermaid Flowcharts & Docker Compose Stacks in 1 Command
+
+Convert an existing Mermaid `flowchart` **or** a `docker-compose.yml` / `compose.yaml` file right from your terminal:
+
+```bash
+# Convert Mermaid (.mmd) or Docker Compose (.yml/.yaml) → editable .wp
 npx wirepulse import architecture.mmd -o architecture.wp
+npx wirepulse import compose.yaml -o stack.wp
 
 # Or compile a Mermaid file straight into an animated zero-JS SVG!
 npx wirepulse build architecture.mmd -o docs/architecture.svg
@@ -79,7 +118,7 @@ npx wirepulse studio
 
 ![wirepulse Visual Studio](./docs/studio-preview.png)
 
-- **Live Split-Pane Editor** with real-time syntax diagnostics and **6 built-in architecture templates**
+- **Live Split-Pane Editor** with real-time syntax diagnostics and **7 built-in architecture templates**
 - **Drag-and-Drop Node Repositioning** right on the SVG canvas (snaps cleanly to grid and updates your `.wp` code!)
 - **GitHub Light / Dark Mode Live Preview** to inspect `theme: auto` before committing
 - **1-Click Exports:** Pure Animated `.svg`, GitHub `<picture>` Light+Dark Markdown snippet, **2x Retina `.png`**, **Animated `.webm` video** (for X/Twitter, LinkedIn & slides), and **Shareable URLs**
@@ -92,6 +131,7 @@ npx wirepulse studio
 ### 1. Scaffold a Starter Diagram
 ```bash
 npx wirepulse init architecture.wp --template microservices-kafka
+npx wirepulse init backend.wp --template fastapi
 ```
 
 ### 2. Compile to a GitHub-Safe Animated SVG
@@ -144,7 +184,7 @@ Point your agent (Claude Code, Cursor, Codex, Antigravity, or Copilot) to [`SKIL
 ```yaml
 title: AI Coding Agent & MCP Runtime
 subtitle: Pure zero-JS animated SVG — auto-adapts to GitHub Light & Dark mode
-theme: auto          # auto | midnight | linear | blueprint | terminal | paper | catppuccin | nord
+theme: auto          # auto | midnight | linear | blueprint | terminal | paper | catppuccin | nord | gruvbox | solarized | dracula | tokyo-night
 direction: LR        # LR | TB
 speed: normal        # slow | normal | fast
 
@@ -166,14 +206,14 @@ router -> vec "semantic search" flow=packet color=amber
 router -> web "fetch url" flow=pulse color=rose
 ```
 
-The `catppuccin` and `nord` dark presets use colors from [Catppuccin Mocha](https://catppuccin.com/palette/#mocha) and [Nord](https://www.nordtheme.com/docs/colors-and-palettes/).
+Built-in community palettes include [Catppuccin Mocha](https://catppuccin.com/palette/#mocha) (`catppuccin`), [Nord](https://www.nordtheme.com/docs/colors-and-palettes/) (`nord`), [Gruvbox Dark](https://github.com/morhetz/gruvbox#palette) (`gruvbox`), [Solarized Light](https://ethanschoonover.com/solarized/) (`solarized`), [Dracula](https://draculatheme.com/contribute) (`dracula`), and [Tokyo Night](https://github.com/folke/tokyonight.nvim) (`tokyo-night`).
 
 ### Layout, Styling & Animation Reference
 
 - **Automatic Layered Layout:** Omit coordinates and `wirepulse` computes a clean topological layout with barycenter crossing minimization. Override any node with `col=1 row=2` (or drag it in Studio!).
 - **Flow Types:** `flow=packet` (glowing moving data packets), `flow=dash` (flowing dashed wire), `flow=pulse` (traveling light wave), `flow=solid` (clean static wire).
 - **Bidirectional Wires:** Use `<->` (or `bidir=true`) for two-way arrowheads and reverse-direction return packets.
-- **Themes:** `auto` (adapts seamlessly to GitHub Light & Dark via `@media (prefers-color-scheme: dark)`), `midnight`, `linear`, `blueprint`, `terminal`, `paper`, `catppuccin`, `nord`.
+- **Themes:** `auto` (adapts seamlessly to GitHub Light & Dark via `@media (prefers-color-scheme: dark)`), `midnight`, `linear`, `blueprint`, `terminal`, `paper`, `catppuccin`, `nord`, `gruvbox`, `solarized`, `dracula`, `tokyo-night`.
 - **Accents:** `cyan`, `violet`, `emerald`, `amber`, `rose`, `blue`, `orange`, `slate`.
 - **30 Built-In Inline Vector Icons:** `browser`, `terminal`, `server`, `database`, `bolt`, `cache`, `queue`, `shield`, `sparkles`, `ai`, `cpu`, `git`, `globe`, `cloud`, `box`, `user`, `mobile`, `code`, `lock`, `plug`, `layers`, `storage`, `chart`, `mail`, `clock`, `key`, `search`, `check`, `api`, `lambda`.
 
