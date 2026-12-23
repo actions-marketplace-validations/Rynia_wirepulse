@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -325,6 +325,31 @@ describe("Repo analyzer", () => {
 });
 
 describe("CLI end-to-end", () => {
+  it("checks an SVG against supplied or embedded source without rewriting it", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wirepulse-check-"));
+    const wp = path.join(dir, "diagram.wp");
+    const svg = path.join(dir, "diagram.svg");
+    const cli = (...args: string[]) => spawnSync(process.execPath, [path.resolve("dist/cli.js"), ...args], { encoding: "utf8" });
+    try {
+      assert.equal(cli("init", wp).status, 0);
+      assert.equal(cli("build", wp, "-o", svg, "--no-grid").status, 0);
+      assert.equal(cli("check", svg, "--no-grid").status, 0);
+      assert.equal(cli("check", wp, svg, "--no-grid").status, 0);
+      const original = fs.readFileSync(svg, "utf8");
+      fs.appendFileSync(wp, "\nnode extra \"Extra\"\n");
+      const stale = cli("check", wp, svg, "--no-grid");
+      assert.equal(stale.status, 1);
+      assert.match(stale.stderr, /out of sync/);
+      assert.equal(fs.readFileSync(svg, "utf8"), original);
+      fs.writeFileSync(svg, original.replace(/<!-- wirepulse:source:base64 [^>]*-->/, ""));
+      assert.match(cli("check", svg).stderr, /no embedded source/);
+      fs.writeFileSync(svg, original.replace('xmlns=', 'data-namespace='));
+      assert.match(cli("check", svg).stderr, /failed SVG validation: missing-xmlns/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("initializes a FastAPI stack with its proxy, data stores and worker", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wirepulse-fastapi-"));
     try {
@@ -598,6 +623,66 @@ services:
     assert.ok(!wp.includes("target:"));
     assert.ok(!wp.includes("published:"));
 
+    const compiled = compileDiagram(wp);
+    assert.equal(compiled.errors.length, 0);
+    assert.equal(compiled.validation.githubSafe, true);
+  });
+
+  it("keeps named volume and network metadata without inventing dependencies", () => {
+    const compose = `
+services:
+  db:
+    image: postgres:16
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - type: volume
+        source: backups
+        target: /backups
+        volume:
+          nocopy: true
+      - type: bind
+        source: ./private
+        target: /private
+    networks:
+      backend:
+        aliases:
+          - database
+  api:
+    image: node:22
+    networks: [backend, frontend]
+    volumes:
+      - { type: volume, source: cache, target: /cache }
+  other:
+    image: nginx
+    build:
+      networks:
+        - build-only
+    networks:
+    - frontend
+    volumes: [webdata:/web, ./private:/private]
+volumes:
+  pgdata:
+  backups:
+  cache:
+networks:
+  backend:
+  frontend:
+`;
+    const services = parseDockerCompose(compose);
+    assert.deepEqual(services.map(s => s.name), ["db", "api", "other"]);
+    assert.deepEqual(services[0].volumes, ["pgdata", "backups"]);
+    assert.deepEqual(services[0].networks, ["backend"]);
+    assert.deepEqual(services[1].volumes, ["cache"]);
+    assert.deepEqual(services[1].networks, ["backend", "frontend"]);
+    assert.deepEqual(services[2].networks, ["frontend"]);
+    assert.deepEqual(services[2].volumes, ["webdata"]);
+    const wp = convertComposeToWirepulse(compose);
+    assert.match(wp, /badge=":5432 · 2 vol · backend"/);
+    assert.match(wp, /badge="1 vol · backend,frontend"/);
+    assert.ok(!wp.includes("->"));
+    assert.ok(!wp.includes("private"));
     const compiled = compileDiagram(wp);
     assert.equal(compiled.errors.length, 0);
     assert.equal(compiled.validation.githubSafe, true);

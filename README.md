@@ -104,6 +104,8 @@ npx wirepulse import compose.yaml -o stack.wp
 npx wirepulse build architecture.mmd -o docs/architecture.svg
 ```
 
+Compose imports show named-volume counts and explicit network names on service badges alongside the published port. Only declared `depends_on` relationships create edges.
+
 `wirepulse` automatically recognizes databases, caches, queues, API gateways, AI agents, browsers, and clusters — assigning crisp inline vector icons, semantic colors, and animated packet flows out of the box.
 
 ---
@@ -147,7 +149,10 @@ npx wirepulse build architecture.wp -o docs/architecture.svg --light-dark
 ### 4. Validate Any SVG for GitHub README / Camo Safety
 ```bash
 npx wirepulse validate docs/architecture.svg
+npx wirepulse check architecture.wp docs/architecture.svg
 ```
+
+For a self-contained SVG, `wirepulse check diagram.svg` compares against its embedded source. Pass the same rendering options used for the build. Use `--theme paper` and `--theme midnight` to check the light and dark outputs separately.
 
 ### 5. Watch Mode (Rebuild on Every Save)
 ```bash
