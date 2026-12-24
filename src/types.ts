@@ -77,6 +77,18 @@ export interface ParseError {
   message: string;
 }
 
+/** Input construct that an importer skipped or could not convert faithfully. */
+export interface ImportWarning extends ParseError {
+  /** Offending input line, trimmed. */
+  source?: string;
+}
+
+export interface ImportResult {
+  /** Converted `.wp` DSL source. */
+  source: string;
+  warnings: ImportWarning[];
+}
+
 export interface ParseResult {
   spec: DiagramSpec;
   errors: ParseError[];
@@ -90,6 +102,8 @@ export interface LayoutNode {
   y: number;
   width: number;
   height: number;
+  titleLines?: string[];
+  subLine?: string;
 }
 
 export interface LayoutGroup {
@@ -120,6 +134,8 @@ export interface LayoutResult {
   nodes: LayoutNode[];
   groups: LayoutGroup[];
   edges: LayoutEdge[];
+  stepX?: number;
+  stepY?: number;
 }
 
 export interface RenderOptions {

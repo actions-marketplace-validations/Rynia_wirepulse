@@ -6,8 +6,8 @@ import { parseArgs } from "node:util";
 import {
   analyzeGitHubRepo,
   compileDiagram,
-  convertComposeToWirepulse,
-  convertMermaidToWirepulse,
+  convertComposeWithWarnings,
+  convertMermaidWithWarnings,
   extractSourceFromSvg,
   generateWirepulseFromSnapshot,
   isDockerComposeSource,
@@ -16,6 +16,7 @@ import {
   VERSION,
 } from "./index.js";
 import type { RepoPreset } from "./repo-analyzer.js";
+import { buildLocalSnapshot } from "./repo-local.js";
 import { startStudioServer } from "./studio.js";
 import { getTemplateById, TEMPLATES } from "./templates.js";
 import { THEME_NAMES } from "./themes.js";
@@ -57,6 +58,8 @@ ${fmt("1", "OPTIONS")}
   -f, --file <path>       Attach a .wp file to Studio for live Ctrl+S saving
       --no-open           Do not auto-open browser when starting Studio
       --preset <name>     Repo output preset: architecture | stack-card (default: architecture)
+      --no-workspaces     \`repo\`: skip monorepo detection, draw a single-package diagram
+      --strict            \`import\`: exit 1 without writing if anything would be lost
       --template <id>     Template id for \`init\` (default: ai-agent-mcp)
   -v, --version           Show version
   -h, --help              Show this help
@@ -190,7 +193,9 @@ async function main(): Promise<void> {
         file: { type: "string", short: "f" },
         "no-open": { type: "boolean", default: false },
         preset: { type: "string" },
+        "no-workspaces": { type: "boolean", default: false },
         template: { type: "string" },
+        strict: { type: "boolean", default: false },
         version: { type: "boolean", short: "v", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
@@ -293,10 +298,12 @@ async function main(): Promise<void> {
     let wpSource = "";
     let label = target;
 
+    const workspaces = !values["no-workspaces"];
+
     const ghRef = parseGitHubRepoRef(target);
     if (ghRef) {
       console.log(`${fmt("36", "Analyzing GitHub repo")} ${ghRef.owner}/${ghRef.repo}…`);
-      const res = await analyzeGitHubRepo(target, { preset });
+      const res = await analyzeGitHubRepo(target, { preset, workspaces });
       wpSource = res.source;
       label = res.repoFullName;
     } else {
@@ -305,41 +312,7 @@ async function main(): Promise<void> {
         console.error(`${fmt("31", "Error:")} Directory not found and not a valid owner/repo: ${target}`);
         process.exit(1);
       }
-      const skip = new Set(["node_modules", ".git", "dist", "dist-test", "build", ".next", "coverage", "__pycache__", "target"]);
-      const files: string[] = [];
-      const walk = (cur: string, relBase: string, depth: number) => {
-        if (depth > 4 || files.length >= 400) return;
-        for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
-          if (skip.has(ent.name)) continue;
-          const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
-          if (ent.isDirectory()) walk(path.join(cur, ent.name), rel, depth + 1);
-          else files.push(rel);
-        }
-      };
-      walk(dirPath, "", 0);
-
-      const readOpt = (name: string): string | undefined => {
-        const p = path.join(dirPath, name);
-        return fs.existsSync(p) && fs.statSync(p).isFile() ? fs.readFileSync(p, "utf8") : undefined;
-      };
-      const pkgRaw = readOpt("package.json");
-      let packageJson;
-      if (pkgRaw) {
-        try { packageJson = JSON.parse(pkgRaw); } catch {}
-      }
-      wpSource = generateWirepulseFromSnapshot(
-        {
-          name: packageJson?.name || path.basename(dirPath),
-          description: packageJson?.description,
-          files,
-          packageJson,
-          requirementsText: readOpt("requirements.txt") || readOpt("pyproject.toml"),
-          goModText: readOpt("go.mod"),
-          cargoTomlText: readOpt("Cargo.toml"),
-          dockerComposeText: readOpt("docker-compose.yml") || readOpt("compose.yml") || readOpt("compose.yaml"),
-        },
-        { preset }
-      );
+      wpSource = generateWirepulseFromSnapshot(await buildLocalSnapshot(dirPath, { workspaces }), { preset, workspaces });
       label = path.basename(dirPath);
     }
 
@@ -376,13 +349,18 @@ async function main(): Promise<void> {
     const outWp = path.resolve(values.out || path.join(parsedName.dir, `${parsedName.name}.wp`));
     const raw = fs.readFileSync(resolvedInput, "utf8");
     const isCompose = /\.ya?ml$/i.test(parsedName.ext) || isDockerComposeSource(raw);
-    const wpSource = isCompose
-      ? convertComposeToWirepulse(raw, {
-          title: parsedName.name.replace(/[-_]+/g, " "),
-        })
-      : convertMermaidToWirepulse(raw, {
-          title: parsedName.name.replace(/[-_]+/g, " "),
-        });
+    const convert = isCompose ? convertComposeWithWarnings : convertMermaidWithWarnings;
+    const { source: wpSource, warnings } = convert(raw, {
+      title: parsedName.name.replace(/[-_]+/g, " "),
+    });
+    for (const w of warnings) {
+      console.error(`${fmt("33", `Warn (line ${w.line}):`)} ${w.message}`);
+      if (w.source) console.error(`    ${w.source}`);
+    }
+    if (values.strict && warnings.length > 0) {
+      console.error(`${fmt("31", "Error:")} ${warnings.length} import warning(s) with --strict; ${outWp} not written.`);
+      process.exit(1);
+    }
     const outDir = path.dirname(outWp);
     if (outDir && !fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
     fs.writeFileSync(outWp, wpSource, "utf8");

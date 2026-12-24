@@ -1,8 +1,14 @@
 # wirepulse
 
-> **Pure zero-JS animated architecture SVGs from a human-friendly DSL or local Visual Studio — built natively for GitHub `README.md`.**
+Turn code, Mermaid flowcharts, Docker Compose files, and GitHub repositories into animated SVG diagrams that work in GitHub `README.md` without JavaScript.
 
-[![Live Studio](https://img.shields.io/badge/▶%20Try%20Live%20Studio-rynia.github.io%2Fwirepulse-22d3ee?style=for-the-badge)](https://rynia.github.io/wirepulse/)
+![AI Coding Agent & MCP Runtime — generated with wirepulse](./examples/ai-agent-mcp.svg)
+
+```bash
+npx wirepulse repo . -o architecture.svg
+```
+
+[**Open Live Studio →**](https://rynia.github.io/wirepulse/) · Zero runtime dependencies · Light & dark mode · MIT
 
 [![npm version](https://img.shields.io/npm/v/wirepulse.svg)](https://www.npmjs.com/package/wirepulse)
 [![CI](https://github.com/Rynia/wirepulse/actions/workflows/ci.yml/badge.svg)](https://github.com/Rynia/wirepulse/actions/workflows/ci.yml)
@@ -12,9 +18,7 @@
 [![GitHub CSP Safe](https://img.shields.io/badge/GitHub%20CSP-Safe%20(0%20scripts)-22d3ee.svg)](#github-readme-csp-safety)
 [![Glama MCP Server](https://glama.ai/mcp/servers/Rynia/wirepulse/badges/score.svg)](https://glama.ai/mcp/servers/Rynia/wirepulse)
 
-![AI Coding Agent & MCP Runtime — generated with wirepulse](./examples/ai-agent-mcp.svg)
-
-*(The diagram above is a **21 KB pure SVG** compiled by `wirepulse` — zero JavaScript, zero external assets, auto-adapts to GitHub Light & Dark mode, and degrades gracefully for `prefers-reduced-motion`.)*
+*(The diagram above is a pure SVG compiled by `wirepulse` — zero JavaScript, zero external assets, auto-adapts to GitHub Light & Dark mode, and degrades gracefully for `prefers-reduced-motion`.)*
 
 ---
 
@@ -56,6 +60,8 @@ For a compact GitHub profile/README tech stack card, use the `stack-card` preset
 
 ```bash
 npx wirepulse repo . -o docs/stack.svg --preset stack-card
+# Skip monorepo workspace detection and render a single-package diagram:
+npx wirepulse repo . -o docs/architecture.svg --no-workspaces
 ```
 
 ---
@@ -99,6 +105,8 @@ Convert an existing Mermaid `flowchart` **or** a `docker-compose.yml` / `compose
 # Convert Mermaid (.mmd) or Docker Compose (.yml/.yaml) → editable .wp
 npx wirepulse import architecture.mmd -o architecture.wp
 npx wirepulse import compose.yaml -o stack.wp
+# Fail with exit code 1 (without writing .wp) if any construct would be lost:
+npx wirepulse import compose.yaml -o stack.wp --strict
 
 # Or compile a Mermaid file straight into an animated zero-JS SVG!
 npx wirepulse build architecture.mmd -o docs/architecture.svg

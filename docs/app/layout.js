@@ -1,5 +1,4 @@
-const NODE_W = 204;
-const NODE_H = 76;
+import { MIN_NODE_W, NODE_H_1, measureNode } from "./text-metrics.js";
 const GAP_X = 112;
 const GAP_Y = 52;
 const PAD_X = 48;
@@ -24,6 +23,8 @@ export function layoutDiagram(spec) {
             nodes: [],
             groups: [],
             edges: [],
+            stepX: MIN_NODE_W + GAP_X,
+            stepY: NODE_H_1 + GAP_Y,
         };
     }
     const nodeIds = spec.nodes.map((n) => n.id);
@@ -151,6 +152,37 @@ export function layoutDiagram(spec) {
     const extraTop = hasGroups ? GROUP_PAD_TOP : 0;
     const extraSide = hasGroups ? GROUP_PAD_X : 0;
     // 3. Calculate pixel coordinates
+    const sizes = new Map(spec.nodes.map((n) => [n.id, measureNode(n)]));
+    // Main axis: each layer is as wide (LR) or tall (TB) as its largest node
+    const defaultLayerSize = isTB ? NODE_H_1 : MIN_NODE_W;
+    const mainGap = isTB ? GAP_Y : GAP_X;
+    const layerSizes = new Map();
+    for (const layer of sortedLayers) {
+        const extents = layerBuckets
+            .get(layer)
+            .map((n) => (isTB ? sizes.get(n.id).height : sizes.get(n.id).width));
+        layerSizes.set(layer, Math.max(...extents));
+    }
+    // Cumulative offset relative to layer 0; empty layers keep the default size
+    const layerOffset = (layer) => {
+        let offset = layer * (defaultLayerSize + mainGap);
+        for (const [other, size] of layerSizes) {
+            if (other >= 0 && other < layer)
+                offset += size - defaultLayerSize;
+            if (other < 0 && other >= layer)
+                offset -= size - defaultLayerSize;
+        }
+        return offset;
+    };
+    // Cross axis: uniform slot so rows (LR) or columns (TB) stay aligned
+    const defaultCrossSize = isTB ? MIN_NODE_W : NODE_H_1;
+    const slotSize = sizes.size
+        ? Math.max(...[...sizes.values()].map((s) => (isTB ? s.width : s.height)))
+        : defaultCrossSize;
+    const crossStep = slotSize + (isTB ? GAP_X : GAP_Y);
+    const mainStep = (layerSizes.size
+        ? [...layerSizes.values()].reduce((a, b) => a + b, 0) / layerSizes.size
+        : defaultLayerSize) + mainGap;
     const layoutNodes = [];
     const layoutNodeMap = new Map();
     for (const node of spec.nodes) {
@@ -165,23 +197,29 @@ export function layoutDiagram(spec) {
         const centerOffset = hasExplicitCross ? 0 : (globalMaxSpan - span) / 2;
         const col = isTB ? cross : layer;
         const row = isTB ? layer : cross;
+        const size = sizes.get(node.id);
+        const mainPos = layerOffset(layer);
+        const crossPos = (cross - meta.minCross + centerOffset) * crossStep;
+        const cellW = isTB ? slotSize : layerSizes.get(layer);
+        const cellH = isTB ? layerSizes.get(layer) : slotSize;
         const computedX = node.x ??
-            PAD_X +
-                extraSide +
-                (isTB ? (cross - meta.minCross + centerOffset) : layer) * (NODE_W + GAP_X);
+            PAD_X + extraSide + (isTB ? crossPos : mainPos) + (cellW - size.width) / 2;
         const computedY = node.y ??
             PAD_TOP +
                 headerHeight +
                 extraTop +
-                (isTB ? layer : (cross - meta.minCross + centerOffset)) * (NODE_H + GAP_Y);
+                (isTB ? mainPos : crossPos) +
+                (cellH - size.height) / 2;
         const ln = {
             node,
             col,
             row,
             x: Math.round(computedX),
             y: Math.round(computedY),
-            width: NODE_W,
-            height: NODE_H,
+            width: size.width,
+            height: size.height,
+            titleLines: size.titleLines,
+            subLine: size.subLine,
         };
         layoutNodes.push(ln);
         layoutNodeMap.set(node.id, ln);
@@ -256,6 +294,8 @@ export function layoutDiagram(spec) {
         nodes: layoutNodes,
         groups: layoutGroups,
         edges: layoutEdges,
+        stepX: Math.round(isTB ? crossStep : mainStep),
+        stepY: Math.round(isTB ? mainStep : crossStep),
     };
 }
 function averageParentPos(id, incoming, assignedCross) {

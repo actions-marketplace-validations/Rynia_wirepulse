@@ -4,7 +4,7 @@ import { renderSvg } from "./renderer.js";
 import type { ParseError, RenderOptions, ValidationResult } from "./types.js";
 import { validateSvg } from "./validator.js";
 
-export const VERSION = "0.5.2";
+export const VERSION = "0.6.1";
 
 const SOURCE_MARKER_PREFIX = "<!-- wirepulse:source:base64 ";
 const SOURCE_MARKER_REGEX = /<!--\s*wirepulse:source:base64\s+([A-Za-z0-9+/=]+)\s*-->/;
@@ -62,9 +62,14 @@ export * from "./types.js";
 export { ICONS, ICON_NAMES, getIconMarkup } from "./icons.js";
 export { THEMES, THEME_NAMES, ACCENTS, ACCENT_NAMES, buildThemeCss } from "./themes.js";
 export { parseDiagram, updateNodeGridInSource } from "./parser.js";
-export { convertMermaidToWirepulse, isMermaidSource } from "./mermaid.js";
+export {
+  convertMermaidToWirepulse,
+  convertMermaidWithWarnings,
+  isMermaidSource,
+} from "./mermaid.js";
 export {
   convertComposeToWirepulse,
+  convertComposeWithWarnings,
   isDockerComposeSource,
   parseDockerCompose,
 } from "./compose.js";
@@ -74,6 +79,15 @@ export {
   parseGitHubRepoRef,
 } from "./repo-analyzer.js";
 export type { RepoGenerateOptions, RepoPreset } from "./repo-analyzer.js";
+export {
+  collectWorkspacePackages,
+  describeWorkspaceSource,
+  discoverWorkspaceDirs,
+  matchWorkspaceGlob,
+  parsePnpmWorkspaceYaml,
+  resolveWorkspaceGlobs,
+} from "./workspaces.js";
+export type { WorkspacePackage } from "./workspaces.js";
 export { layoutDiagram } from "./layout.js";
 export { renderSvg } from "./renderer.js";
 export { validateSvg } from "./validator.js";

@@ -7,7 +7,9 @@ import { describe, it } from "node:test";
 import {
   compileDiagram,
   convertComposeToWirepulse,
+  convertComposeWithWarnings,
   convertMermaidToWirepulse,
+  convertMermaidWithWarnings,
   extractSourceFromSvg,
   generateWirepulseFromSnapshot,
   handleMcpRequest,
@@ -22,7 +24,22 @@ import {
   TEMPLATES,
   updateNodeGridInSource,
   validateSvg,
+  analyzeGitHubRepo,
+  collectWorkspacePackages,
+  discoverWorkspaceDirs,
+  matchWorkspaceGlob,
+  parsePnpmWorkspaceYaml,
+  resolveWorkspaceGlobs,
 } from "../src/index.js";
+import type { WorkspacePackage } from "../src/index.js";
+import { buildLocalSnapshot } from "../src/repo-local.js";
+import {
+  estimateTextWidth,
+  measureNode,
+  SUB_PX,
+  truncateToWidth,
+  wrapLabel,
+} from "../src/text-metrics.js";
 
 describe("parseDiagram (DSL & JSON)", () => {
   it("parses headers, groups, nodes, edges, and bidirectional arrows", () => {
@@ -706,5 +723,517 @@ networks:
     const compiled = compileDiagram(wp);
     assert.equal(compiled.errors.length, 0);
     assert.equal(compiled.validation.githubSafe, true);
+  });
+});
+
+describe("text metrics & dynamic node sizing", () => {
+  const single = (label: string, extra = "") => {
+    const { spec } = parseDiagram(`node a "${label}" ${extra}`);
+    return { node: layoutDiagram(spec).nodes[0], svg: renderSvg(spec) };
+  };
+
+  it("keeps the previous geometry for short labels", () => {
+    const { node, svg } = single("API", 'sub="Node"');
+    assert.equal(node.width, 204);
+    assert.equal(node.height, 76);
+    assert.equal(node.titleLines?.length, 1);
+    assert.ok(svg.includes(`y="${node.y + 34}" class="wp-node-title"`));
+    assert.ok(svg.includes(`y="${node.y + 52}" class="wp-node-sub"`));
+    assert.ok(svg.includes(`y="${node.y + 17}" width="40"`));
+    assert.ok(single("API").svg.includes(`y="${node.y + 43}" class="wp-node-title"`));
+  });
+
+  it("widens the card for a medium title without truncating it", () => {
+    const { node } = single("Authentication Service");
+    assert.ok(node.width > 204 && node.width <= 280);
+    assert.deepEqual(node.titleLines, ["Authentication Service"]);
+    assert.equal(node.height, 76);
+  });
+
+  it("wraps a long title onto two lines at a hyphen", () => {
+    const { node, svg } = single("payments-reconciliation-worker");
+    assert.equal(node.width, 280);
+    assert.equal(node.height, 93);
+    assert.deepEqual(node.titleLines, ["payments-reconciliation-", "worker"]);
+    assert.ok(svg.includes(`y="${node.y + 39}" class="wp-node-title"`));
+    assert.ok(svg.includes(`y="${node.y + 56}" class="wp-node-title"`));
+    assert.ok(!svg.includes("<tspan"));
+    assert.ok(!svg.includes("…"));
+  });
+
+  it("ellipsizes the second line of a very long title", () => {
+    const { node } = single("extraordinarily verbose service name ".repeat(4).trim());
+    assert.equal(node.width, 280);
+    assert.equal(node.titleLines?.length, 2);
+    assert.ok(node.titleLines![1].endsWith("…"));
+  });
+
+  it("wraps snake_case names at underscores", () => {
+    const { node } = single("snake_case_very_long_service_name");
+    assert.equal(node.titleLines?.length, 2);
+    assert.ok(node.titleLines![0].endsWith("_"));
+    assert.equal(node.titleLines!.join(""), "snake_case_very_long_service_name");
+  });
+
+  it("handles empty, unbreakable, and astral-plane text", () => {
+    assert.deepEqual(wrapLabel("", 200, 13.5), [""]);
+    const lines = wrapLabel("x".repeat(80), 200, 13.5);
+    assert.equal(lines.length, 2);
+    assert.ok(lines[1].endsWith("…"));
+    const cut = truncateToWidth("🚀".repeat(30), 100, SUB_PX);
+    assert.ok(cut.endsWith("…"));
+    assert.ok(estimateTextWidth(cut, SUB_PX) <= 100);
+    assert.equal(cut, `${"🚀".repeat(Array.from(cut).length - 1)}…`);
+  });
+
+  it("escapes XML after measuring the raw text", () => {
+    const { svg } = single("A & B <Gateway>");
+    assert.ok(svg.includes("&amp;"));
+    assert.ok(svg.includes("&lt;"));
+    assert.equal(validateSvg(svg).valid, true);
+  });
+
+  it("measures Turkish text deterministically", () => {
+    const label = "Ödeme İşleyici ğüşıöç";
+    const decomposed = measureNode({ label: label.normalize("NFD") });
+    assert.equal(decomposed.width, measureNode({ label }).width);
+    assert.equal(decomposed.height, 76);
+    assert.equal(validateSvg(single(label).svg).valid, true);
+  });
+
+  it("spaces mixed-width LR columns and anchors groups and edges to real widths", () => {
+    const { spec } = parseDiagram(`
+group g "Core" color=cyan
+node a "payments-reconciliation-worker" group=g
+node b "DB"
+a -> b
+`);
+    const layout = layoutDiagram(spec);
+    const [a, b] = layout.nodes;
+    assert.equal(a.width, 280);
+    assert.equal(b.width, 204);
+    assert.ok(a.x + a.width < b.x);
+    assert.ok(layout.groups[0].x < a.x);
+    assert.ok(layout.groups[0].x + layout.groups[0].width > a.x + a.width);
+    assert.equal(layout.edges[0].startX, a.x + a.width);
+  });
+
+  it("reserves 12px for the pulse indicator", () => {
+    const sublabel = "a sublabel that is far too long to fit inside one card";
+    const plain = measureNode({ label: "A", sublabel });
+    const pulsing = measureNode({ label: "A", sublabel, pulse: true });
+    assert.equal(plain.width, 280);
+    assert.equal(plain.subLine, truncateToWidth(sublabel, 200, SUB_PX));
+    assert.equal(pulsing.subLine, truncateToWidth(sublabel, 188, SUB_PX));
+  });
+
+  it("publishes the grid pitch on the SVG root", () => {
+    const { svg } = single("API");
+    assert.match(svg, /^<svg [^>]*data-wp-step-x="316" data-wp-step-y="128"/);
+    assert.equal(validateSvg(svg).valid, true);
+  });
+
+  it("handles empty diagrams without NaN or infinite grid steps", () => {
+    const { spec } = parseDiagram(`title "Empty"`);
+    const layout = layoutDiagram(spec);
+    assert.equal(layout.stepX, 316);
+    assert.equal(layout.stepY, 128);
+    const svg = renderSvg(spec);
+    assert.ok(!svg.includes("NaN") && !svg.includes("Infinity"));
+    assert.match(svg, /^<svg [^>]*data-wp-step-x="316" data-wp-step-y="128"/);
+    assert.equal(validateSvg(svg).valid, true);
+  });
+
+  it("spaces mixed-size TB rows and columns without overlap", () => {
+    const { spec } = parseDiagram(`
+direction: TB
+node a "payments-reconciliation-worker"
+node b "Authentication Service"
+node c "DB"
+a -> c
+b -> c
+`);
+    const layout = layoutDiagram(spec);
+    const [a, b, c] = layout.nodes;
+    assert.equal(a.height, 93);
+    assert.equal(a.width, 280);
+    assert.ok(b.width > 204 && b.width <= 280);
+    assert.ok(a.x + a.width < b.x || b.x + b.width < a.x);
+    assert.ok(a.y + a.height < c.y);
+    assert.ok(b.y + b.height < c.y);
+    assert.equal(validateSvg(renderSvg(spec)).valid, true);
+  });
+});
+
+describe("import warnings", () => {
+  const lossyMermaid = [
+    "%% comment",
+    "flowchart LR",
+    "",
+    "  A[Web] --> B[API] %% trailing comment",
+    "  classDef hot fill:#f00",
+    "  A --o B",
+    "  A --> B --> C",
+  ].join("\n");
+
+  it("reports skipped Mermaid lines without changing the output", () => {
+    const { source, warnings } = convertMermaidWithWarnings(lossyMermaid);
+    assert.equal(source, convertMermaidToWirepulse(lossyMermaid));
+    assert.deepEqual(warnings.map((w) => w.line), [5, 6, 7]);
+    assert.equal(warnings[0].source, "classDef hot fill:#f00");
+    assert.match(warnings[2].message, /Chained/);
+  });
+
+  it("stays silent for clean Mermaid input", () => {
+    const clean = [
+      "%% comment",
+      "graph TD",
+      "",
+      "subgraph data [Data]",
+      "  db[(Postgres)]",
+      "end",
+      'A["a --> b"] -->|x --- y| db',
+      "A -- reads --> db",
+      "A & B -.-> db",
+    ].join("\n");
+    assert.deepEqual(convertMermaidWithWarnings(clean).warnings, []);
+  });
+
+  it("reports lossy Compose constructs with line numbers", () => {
+    const compose = [
+      "services:",
+      "  api:",
+      "    image: node",
+      "    links:",
+      "      - db",
+      "    depends_on:",
+      "      db:",
+      "        condition: service_healthy",
+      "      ghost:",
+      "        condition: service_started",
+      "  db:",
+      "    image: postgres",
+      '    ports: ["5432:5432"]',
+    ].join("\n");
+    const { source, warnings } = convertComposeWithWarnings(compose);
+    assert.equal(source, convertComposeToWirepulse(compose));
+    assert.deepEqual(warnings.map((w) => w.line), [4, 8, 9, 13]);
+    assert.match(warnings[1].message, /condition/);
+  });
+
+  it("stays silent for a clean Compose file", () => {
+    const compose = [
+      "version: '3'",
+      "services:",
+      "  api:",
+      "    image: node",
+      "    restart: always",
+      "    environment:",
+      "      - A=1",
+      "    depends_on: [db]",
+      "    networks: [back]",
+      "  db:",
+      "    image: postgres",
+      "networks:",
+      "  back:",
+    ].join("\n");
+    assert.equal(convertComposeWithWarnings(compose).warnings.length, 0);
+  });
+
+  it("CLI import prints warnings and honours --strict", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wirepulse-strict-"));
+    const cli = (...args: string[]) =>
+      spawnSync(process.execPath, [path.resolve("dist/cli.js"), ...args], { encoding: "utf8" });
+    try {
+      const lossy = path.join(dir, "lossy.mmd");
+      const clean = path.join(dir, "clean.mmd");
+      const out = path.join(dir, "out.wp");
+      fs.writeFileSync(lossy, lossyMermaid, "utf8");
+      fs.writeFileSync(clean, "flowchart LR\n  A --> B\n", "utf8");
+
+      const loose = cli("import", lossy, "-o", out);
+      assert.equal(loose.status, 0);
+      assert.match(loose.stderr, /line 5/);
+      assert.ok(fs.existsSync(out));
+
+      fs.rmSync(out);
+      const strict = cli("import", lossy, "-o", out, "--strict");
+      assert.equal(strict.status, 1);
+      assert.match(strict.stderr, /line 5/);
+      assert.equal(fs.existsSync(out), false);
+
+      const ok = cli("import", clean, "-o", out, "--strict");
+      assert.equal(ok.status, 0);
+      assert.equal(ok.stderr, "");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Monorepo workspaces (v0.6.0)", () => {
+  const pkg = (dir: string, name: string, extra: Partial<WorkspacePackage> = {}): WorkspacePackage => ({ dir, name, ...extra });
+  const nodeLines = (wp: string) => wp.split("\n").filter((l) => l.startsWith("node "));
+  const clean = (wp: string) => {
+    const compiled = compileDiagram(wp);
+    assert.deepEqual(compiled.errors, []);
+    assert.equal(validateSvg(compiled.svg).githubSafe, true);
+  };
+
+  /** Offline GitHub: `manifests` maps repo paths to file contents. */
+  const fakeGitHub = (manifests: Record<string, string>, opts: { truncated?: boolean; status?: number } = {}) => {
+    const calls: string[] = [];
+    let active = 0;
+    let peak = 0;
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.startsWith("https://api.github.com/")) {
+        if (opts.status) return new Response("{}", { status: opts.status });
+        if (!url.includes("/git/trees/")) return Response.json({ name: "mono", default_branch: "main" });
+        const filler = Array.from({ length: 700 }, (_, i) => ({ path: `a-filler/f${i}.txt` }));
+        const tree = [...filler, ...Object.keys(manifests).map((path) => ({ path }))];
+        return Response.json({ tree, truncated: opts.truncated });
+      }
+      peak = Math.max(peak, ++active);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      active--;
+      const body = manifests[url.split("/main/")[1]];
+      return body === undefined ? new Response("", { status: 404 }) : new Response(body);
+    }) as typeof fetch;
+    return { fetchImpl, calls, peak: () => peak };
+  };
+
+  it("parses pnpm-workspace.yaml and matches globs", () => {
+    const yaml = [
+      "# root",
+      "packages:",
+      "  - 'apps/*' # apps",
+      '  - "packages/**"',
+      "",
+      "  - !**/test/**",
+      "catalog:",
+      "  - ignored/*",
+    ].join("\n");
+    assert.deepEqual(parsePnpmWorkspaceYaml(yaml), ["apps/*", "packages/**", "!**/test/**"]);
+    assert.deepEqual(parsePnpmWorkspaceYaml(`packages: [a, "b", 'c/*'] # x`), ["a", "b", "c/*"]);
+    assert.deepEqual(parsePnpmWorkspaceYaml("catalog:\n  react: 1\n"), []);
+
+    assert.equal(matchWorkspaceGlob("apps/*", "apps/web"), true);
+    assert.equal(matchWorkspaceGlob("./apps/*/", "apps/web"), true);
+    assert.equal(matchWorkspaceGlob("apps/*", "apps/web/sub"), false);
+    assert.equal(matchWorkspaceGlob("packages/**", "packages"), true);
+    assert.equal(matchWorkspaceGlob("packages/**", "packages/a/b"), true);
+    assert.equal(matchWorkspaceGlob("pkg.s/*", "pkgxs/a"), false);
+
+    const files = ["package.json", "apps/web/package.json", "packages/a/package.json", "packages/a/test/fx/package.json"];
+    assert.deepEqual(discoverWorkspaceDirs(files, ["apps/*", "packages/**", "!**/test/**"]), ["apps/web", "packages/a"]);
+  });
+
+  it("draws apps and packages from npm, Yarn and pnpm declarations", async () => {
+    assert.deepEqual(resolveWorkspaceGlobs({ workspaces: ["x/*"] }, "packages:\n  - y/*\n"), ["y/*"]);
+    const manifests = {
+      "apps/web/package.json": JSON.stringify({ name: "web", dependencies: { "@acme/ui": "*", next: "1" } }),
+      "packages/ui/package.json": JSON.stringify({ name: "@acme/ui" }),
+    };
+    const variants: Array<Record<string, string>> = [
+      { "package.json": JSON.stringify({ workspaces: ["apps/*", "packages/*"] }) },
+      { "package.json": JSON.stringify({ workspaces: { packages: ["apps/*", "packages/*"] } }) },
+      { "package.json": "{}", "pnpm-workspace.yaml": "packages:\n  - apps/*\n  - packages/*\n" },
+    ];
+    for (const root of variants) {
+      const gh = fakeGitHub({ ...root, ...manifests });
+      const { source } = await analyzeGitHubRepo("acme/mono", { fetchImpl: gh.fetchImpl });
+      assert.match(source, /group apps "Applications" color=cyan/);
+      assert.match(source, /group packages "Packages" color=violet/);
+      assert.match(source, /web -> ui "uses" flow=packet/);
+      clean(source);
+    }
+  });
+
+  it("uses the folder convention only for two or more packages", async () => {
+    const two = fakeGitHub({
+      "packages/a/package.json": '{"name":"a"}',
+      "packages/b/package.json": '{"name":"b"}',
+    });
+    assert.match((await analyzeGitHubRepo("acme/mono", { fetchImpl: two.fetchImpl })).source, /Monorepo Architecture/);
+
+    const one = fakeGitHub({ "packages/a/package.json": '{"name":"a"}' });
+    assert.match((await analyzeGitHubRepo("acme/mono", { fetchImpl: one.fetchImpl })).source, /System Architecture/);
+    assert.equal(one.calls.some((url) => url.includes("packages/a")), false);
+  });
+
+  it("leaves single-package output unchanged and honors workspaces: false", () => {
+    const base = { name: "solo", files: ["src/index.ts"], packageJson: { name: "solo", dependencies: { express: "5" } } };
+    const expected = generateWirepulseFromSnapshot(base);
+    const workspacePackages = [pkg("packages/a", "a"), pkg("packages/b", "b")];
+    assert.equal(generateWirepulseFromSnapshot({ ...base, workspacePackages: [workspacePackages[0]] }), expected);
+    assert.equal(generateWirepulseFromSnapshot({ ...base, workspacePackages }, { workspaces: false }), expected);
+    assert.notEqual(generateWirepulseFromSnapshot({ ...base, workspacePackages }), expected);
+  });
+
+  it("caps reads, concurrency and visible nodes", async () => {
+    const dirs = Array.from({ length: 30 }, (_, i) => `packages/p${String(i).padStart(2, "0")}`);
+    let reads = 0;
+    let active = 0;
+    let peak = 0;
+    const { packages, omitted } = await collectWorkspacePackages(
+      dirs,
+      async (file) => {
+        reads++;
+        peak = Math.max(peak, ++active);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        active--;
+        return JSON.stringify({ name: file.split("/")[1] });
+      },
+      { limit: 12, concurrency: 4 }
+    );
+    assert.equal(reads, 12);
+    assert.ok(peak <= 4);
+    assert.equal(omitted, 18);
+
+    const wp = generateWirepulseFromSnapshot({ name: "big", files: [], workspacePackages: packages, omittedWorkspaces: omitted });
+    assert.equal(nodeLines(wp).filter((l) => !l.startsWith("node more ")).length, 10);
+    assert.match(wp, /node more "\+20 packages"/);
+    assert.match(wp, /subtitle: 30 packages/);
+    clean(wp);
+  });
+
+  it("keeps two API calls, tolerates truncated trees and preserves the 403 message", async () => {
+    const manifests: Record<string, string> = { "package.json": "{}" };
+    for (let i = 0; i < 20; i++) manifests[`packages/p${i}/package.json`] = JSON.stringify({ name: `p${i}` });
+    const gh = fakeGitHub(manifests, { truncated: true });
+    const { source } = await analyzeGitHubRepo("acme/mono", { fetchImpl: gh.fetchImpl });
+    assert.equal(gh.calls.filter((url) => url.startsWith("https://api.github.com/")).length, 2);
+    assert.equal(gh.calls.filter((url) => /packages\/p\d+\/package\.json$/.test(url)).length, 12);
+    assert.ok(gh.peak() <= 4);
+    assert.ok(source.startsWith("# Note: GitHub truncated"));
+    clean(source);
+
+    const limited = fakeGitHub({}, { status: 403 });
+    await assert.rejects(analyzeGitHubRepo("acme/mono", { fetchImpl: limited.fetchImpl }), /rate limit reached \(60 req\/hr\)/);
+  });
+
+  it("keeps a monorepo stack card within six grouped nodes", () => {
+    const workspacePackages = Array.from({ length: 9 }, (_, i) =>
+      pkg(`packages/p${i}`, `p${i}`, i ? { dependencies: { p0: "*" } } : {})
+    );
+    const wp = generateWirepulseFromSnapshot({ name: "m", files: [], workspacePackages }, { preset: "stack-card" });
+    assert.equal(nodeLines(wp).length, 6);
+    assert.ok(nodeLines(wp).every((l) => l.includes("group=stack")));
+    assert.match(wp, /node more "\+4 packages"/);
+    assert.match(wp, /p1 -> p0 flow=dash/);
+    assert.match(wp, /speed: slow/);
+    clean(wp);
+  });
+
+  it("sanitizes scoped and reserved package names", () => {
+    const names = ["@acme/ui-kit", "node", "more", "edge", "@other/ui-kit", "9lives"];
+    const workspacePackages = names.map((name, i) =>
+      pkg(`apps/a${i}`, name, { dependencies: Object.fromEntries(names.map((n) => [n, "*"])) })
+    );
+    const wp = generateWirepulseFromSnapshot({ name: "m", files: [".github/workflows/ci.yml", "Dockerfile"], workspacePackages });
+    for (const id of ["ui_kit", "ui_kit_2", "pkg_node", "pkg_more", "pkg_edge", "pkg_9lives"]) {
+      assert.match(wp, new RegExp(`^node ${id} `, "m"));
+    }
+    assert.match(wp, /pkg_node -> ci "verify" flow=dash/);
+    assert.equal(wp.split("\n").filter((l) => / "(uses|dev)" /.test(l)).length, 16);
+    clean(wp);
+  });
+
+  it("is deterministic for shuffled file lists", async () => {
+    const files = ["apps/web/package.json", "packages/b/package.json", "packages/a/package.json", "Dockerfile"];
+    const build = async (list: string[]) => {
+      const dirs = discoverWorkspaceDirs(list, ["apps/*", "packages/*"]);
+      const { packages } = await collectWorkspacePackages(dirs, async (f) => JSON.stringify({ name: f.split("/")[1] }), {
+        limit: 12,
+        concurrency: 4,
+      });
+      return generateWirepulseFromSnapshot({ name: "m", files: list, workspacePackages: packages });
+    };
+    assert.equal(await build([...files].reverse()), await build(files));
+  });
+
+  it("finds local workspace packages beyond the 400-file walk cap", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wirepulse-mono-"));
+    try {
+      fs.mkdirSync(path.join(dir, "a-filler"));
+      for (let i = 0; i < 450; i++) fs.writeFileSync(path.join(dir, "a-filler", `f${i}.txt`), "");
+      for (const name of ["core", "build", "ui"]) {
+        fs.mkdirSync(path.join(dir, "packages", name), { recursive: true });
+        fs.writeFileSync(path.join(dir, "packages", name, "package.json"), JSON.stringify({ name }));
+      }
+      const snapshot = await buildLocalSnapshot(dir);
+      assert.deepEqual(snapshot.workspacePackages?.map((p) => p.name), ["build", "core", "ui"]);
+      clean(generateWirepulseFromSnapshot(snapshot));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("warns on inline depends_on mappings in Docker Compose", () => {
+    const yaml = `
+services:
+  api:
+    image: node:22
+    depends_on:
+      db: { condition: service_healthy }
+  db:
+    image: postgres:16
+`;
+    const { warnings } = convertComposeWithWarnings(yaml);
+    assert.ok(warnings.some((w) => w.line === 6 && /Inline `depends_on` options for `db`/.test(w.message)));
+  });
+
+  it("detects root package.json and workspaces past the 600-entry tree slice", async () => {
+    const manifests: Record<string, string> = {};
+    for (let i = 0; i < 610; i++) {
+      manifests[`assets/f${String(i).padStart(4, "0")}.txt`] = "";
+    }
+    manifests["package.json"] = JSON.stringify({ name: "huge-mono", workspaces: ["apps/*", "packages/*"] });
+    manifests["apps/web/package.json"] = JSON.stringify({ name: "@acme/web", dependencies: { "@acme/ui": "workspace:*" } });
+    manifests["packages/ui/package.json"] = JSON.stringify({ name: "@acme/ui" });
+    const gh = fakeGitHub(manifests);
+    const { source } = await analyzeGitHubRepo("acme/huge-mono", { fetchImpl: gh.fetchImpl });
+    assert.match(source, /group apps "Applications"/);
+    assert.match(source, /group packages "Packages"/);
+    assert.match(source, /web -> ui "uses"/);
+    clean(source);
+  });
+
+  it("skips local workspace collection when workspaces: false", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wirepulse-nows-"));
+    try {
+      for (const name of ["web", "ui"]) {
+        fs.mkdirSync(path.join(dir, "packages", name), { recursive: true });
+        fs.writeFileSync(path.join(dir, "packages", name, "package.json"), JSON.stringify({ name }));
+      }
+      const snapshot = await buildLocalSnapshot(dir, { workspaces: false });
+      assert.equal(snapshot.workspacePackages, undefined);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("truncates very long strings within maxPx in a single pass", () => {
+    const huge = "a".repeat(2000);
+    const cut = truncateToWidth(huge, 120, SUB_PX);
+    assert.ok(cut.endsWith("…"));
+    assert.ok(estimateTextWidth(cut, SUB_PX) <= 120);
+    assert.ok(estimateTextWidth(cut.slice(0, -1) + "a…", SUB_PX) > 120);
+  });
+
+  it("classifies peer/dev-only UI packages under packages/* as UI Library", () => {
+    const workspacePackages = [
+      pkg("apps/web", "@acme/web", { dependencies: { next: "^15.0.0", react: "^19.0.0", "@acme/ui": "workspace:*" } }),
+      pkg("packages/ui", "@acme/ui", {
+        peerDependencies: { react: "^19.0.0" },
+        devDependencies: { react: "^19.0.0", vite: "^6.0.0" },
+      }),
+    ];
+    const wp = generateWirepulseFromSnapshot({ name: "ui-mono", files: [], workspacePackages });
+    assert.match(wp, /node ui "@acme\/ui" sub="UI Library" icon=layers/);
+    assert.doesNotMatch(wp, /node ui .*React SPA/);
+    clean(wp);
   });
 });

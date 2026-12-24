@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { convertMermaidToWirepulse } from "./mermaid.js";
+import { convertMermaidWithWarnings } from "./mermaid.js";
 import { parseDiagram, updateNodeGridInSource } from "./parser.js";
 import { analyzeGitHubRepo } from "./repo-analyzer.js";
 import { renderSvg } from "./renderer.js";
@@ -155,9 +155,9 @@ export function startStudioServer(opts: StudioServerOptions): Promise<RunningStu
       try {
         const body = await readJsonBody(req);
         const mermaid = typeof body.mermaid === "string" ? body.mermaid : "";
-        const converted = convertMermaidToWirepulse(mermaid);
+        const converted = convertMermaidWithWarnings(mermaid);
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ source: converted }));
+        res.end(JSON.stringify(converted));
       } catch (err) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(

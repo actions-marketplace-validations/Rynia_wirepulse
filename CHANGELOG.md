@@ -2,6 +2,29 @@
 
 All notable changes to `wirepulse` will be documented in this file.
 
+## [0.6.1] - 2026-12-25
+
+### Fixed
+- **Monorepo UI Library Classification (`src/repo-analyzer.ts`):** Workspace packages under `packages/*` or `libs/*` that list React, Vue, or Svelte only in `peerDependencies` / `devDependencies` (not runtime `dependencies`) are now labeled `UI Library` with the `layers` icon instead of `React SPA` / `Vue App`.
+
+### Changed
+- **Docs:** Added brief CLI examples for `wirepulse repo --no-workspaces` and `wirepulse import --strict` in `README.md`.
+- **Automated OIDC Releases:** Added `.github/workflows/release.yml` for zero-secret publishing to npm (Trusted Publishing with `--provenance`) and the Official MCP Registry (`github-oidc`).
+
+## [0.6.0] - 2026-12-25
+
+### Added
+- **Adaptive Node Sizing & 2-Line Label Wrapping (`src/text-metrics.ts`):** Dependency-free Unicode-aware width estimation grows node cards from `204px` up to `280px` and wraps long labels across two lines at spaces, `-`, `_`, `/`, `.`, and `:`. Short labels preserve exact `204 × 76` geometry, XML escaping runs strictly after wrapping, and `<svg>` publishes `data-wp-step-x` / `data-wp-step-y` so Studio drag-to-move stays aligned.
+- **Line-Numbered Import Warnings & `--strict` (`src/mermaid.ts`, `src/compose.ts`, `src/cli.ts`, Studio):** Added `convertMermaidWithWarnings()` and `convertComposeWithWarnings()` without breaking existing signatures. CLI `import` prints line-numbered warnings to `stderr`, `--strict` exits `1` without overwriting the output `.wp` file, and Studio renders diagnostics safely via `textContent`.
+- **Monorepo Workspace Detection (`src/workspaces.ts`, `src/repo-local.ts`, `src/repo-analyzer.ts`):** Detects `pnpm-workspace.yaml`, npm/Yarn `workspaces`, and `apps/*` + `packages/*` conventions (2+ packages). Renders grouped package dependency graphs with `stack-card` support, caps remote reads via `raw.githubusercontent.com` (`api.github.com` stays at 2 calls), and adds `--no-workspaces` to fall back to a single-package diagram.
+
+### Fixed & Hardened
+- Passed `--no-workspaces` cleanly to local `buildLocalSnapshot()` and added `realpathSync()` symlink containment checks inside repository roots.
+- Checked root manifests against the full GitHub tree rather than the 600-entry slice in large repositories.
+- Reported warnings for inline Docker Compose `depends_on` mappings (e.g., `db: { condition: service_healthy }`).
+- Refactored `truncateToWidth()` to a single-pass `O(n)` calculation.
+- Updated `README.md` above-the-fold layout for instant clarity.
+
 ## [0.5.2] - 2026-12-23
 
 ### Added

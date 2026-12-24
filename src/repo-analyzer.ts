@@ -1,4 +1,15 @@
 import type { AccentColor } from "./types.js";
+import {
+  collectWorkspacePackages,
+  describeWorkspaceSource,
+  discoverWorkspaceDirs,
+  resolveWorkspaceGlobs,
+  type WorkspacePackage,
+} from "./workspaces.js";
+
+const MAX_WORKSPACE_PACKAGES = 12;
+const FETCH_CONCURRENCY = 4;
+const MAX_INTERNAL_EDGES = 16;
 
 export interface RepoSnapshot {
   name: string;
@@ -11,11 +22,19 @@ export interface RepoSnapshot {
     bin?: unknown;
     dependencies?: Record<string, string>;
     devDependencies?: Record<string, string>;
+    peerDependencies?: Record<string, string>;
+    workspaces?: string[] | { packages?: string[] };
+    private?: boolean;
   };
   requirementsText?: string;
   goModText?: string;
   cargoTomlText?: string;
   dockerComposeText?: string;
+  pnpmWorkspaceText?: string;
+  workspacePackages?: WorkspacePackage[];
+  workspaceSource?: string;
+  omittedWorkspaces?: number;
+  treeTruncated?: boolean;
 }
 
 interface DetectedComponent {
@@ -66,6 +85,85 @@ export type RepoPreset = "architecture" | "stack-card";
 
 export interface RepoGenerateOptions {
   preset?: RepoPreset;
+  /** Draw a package graph for monorepos (default: true). */
+  workspaces?: boolean;
+  /** Override the global `fetch` used by `analyzeGitHubRepo`. */
+  fetchImpl?: typeof fetch;
+}
+
+function detectClient(deps: Set<string>, hasTauri: boolean): DetectedComponent | undefined {
+  if (hasAny(deps, ["next"])) {
+    return { id: "web", label: "Next.js App", sublabel: "React SSR / Edge", icon: "browser", color: "cyan", layer: "client", pulse: true };
+  } else if (hasAny(deps, ["expo", "react-native"])) {
+    return { id: "mobile", label: "Mobile App", sublabel: "React Native · Expo", icon: "mobile", color: "cyan", layer: "client", pulse: true };
+  } else if (hasAny(deps, ["react", "react-dom"])) {
+    return { id: "web", label: "React SPA", sublabel: hasAny(deps, ["vite"]) ? "Vite Frontend" : "Web Client", icon: "browser", color: "cyan", layer: "client", pulse: true };
+  } else if (hasAny(deps, ["vue", "nuxt"])) {
+    return { id: "web", label: hasAny(deps, ["nuxt"]) ? "Nuxt App" : "Vue App", sublabel: "Web Client", icon: "browser", color: "emerald", layer: "client", pulse: true };
+  } else if (hasAny(deps, ["svelte", "@sveltejs/kit"])) {
+    return { id: "web", label: "SvelteKit", sublabel: "Web Client", icon: "browser", color: "orange", layer: "client", pulse: true };
+  } else if (hasAny(deps, ["astro"])) {
+    return { id: "web", label: "Astro Site", sublabel: "Islands Web App", icon: "browser", color: "violet", layer: "client", pulse: true };
+  } else if (hasAny(deps, ["electron", "@tauri-apps/api"]) || hasTauri) {
+    return { id: "desktop", label: "Desktop App", sublabel: hasTauri ? "Tauri Native" : "Electron", icon: "browser", color: "cyan", layer: "client", pulse: true };
+  }
+  return undefined;
+}
+
+function detectCore(deps: Set<string>, pyText: string, goText: string, rustText: string): DetectedComponent[] {
+  const found: DetectedComponent[] = [];
+  if (hasAny(deps, ["@modelcontextprotocol/sdk"]) || pyText.includes("mcp")) {
+    found.push({ id: "mcp", label: "MCP Server", sublabel: "JSON-RPC 2.0 Tools", icon: "cpu", color: "violet", badge: "MCP", layer: "core", pulse: true });
+  }
+  if (hasAny(deps, ["express", "fastify", "hono", "koa", "@nestjs/core"])) {
+    const fw = hasAny(deps, ["@nestjs/core"])
+      ? "NestJS"
+      : hasAny(deps, ["hono"])
+        ? "Hono"
+        : hasAny(deps, ["fastify"])
+          ? "Fastify"
+          : "Express";
+    found.push({ id: "api", label: `${fw} API`, sublabel: "Node.js Backend", icon: "server", color: "blue", layer: "core", pulse: true });
+  } else if (pyText.includes("fastapi") || pyText.includes("django") || pyText.includes("flask")) {
+    const fw = pyText.includes("fastapi") ? "FastAPI" : pyText.includes("django") ? "Django" : "Flask";
+    found.push({ id: "api", label: `${fw} Server`, sublabel: "Python API", icon: "server", color: "blue", layer: "core", pulse: true });
+  } else if (goText.includes("gin-gonic") || goText.includes("gofiber") || goText.includes("labstack/echo")) {
+    found.push({ id: "api", label: "Go HTTP API", sublabel: "High-Throughput", icon: "server", color: "cyan", layer: "core", pulse: true });
+  } else if (rustText.includes("axum") || rustText.includes("actix-web")) {
+    found.push({ id: "api", label: "Rust Service", sublabel: rustText.includes("axum") ? "Axum Runtime" : "Actix Web", icon: "cpu", color: "orange", layer: "core", pulse: true });
+  }
+
+  if (hasAny(deps, ["discord.js"]) || pyText.includes("discord")) {
+    found.push({ id: "bot", label: "Discord Bot", sublabel: "Gateway Events", icon: "plug", color: "violet", layer: "core", pulse: true });
+  }
+  if (hasAny(deps, ["graphql", "@apollo/server", "trpc", "@trpc/server"])) {
+    found.push({ id: "gql", label: hasAny(deps, ["@trpc/server"]) ? "tRPC Router" : "GraphQL Layer", sublabel: "Typed Schema", icon: "api", color: "violet", layer: "core" });
+  }
+  if (hasAny(deps, ["three", "@react-three/fiber"])) {
+    found.push({ id: "webgl", label: "3D WebGL Engine", sublabel: "Three.js Shaders", icon: "layers", color: "violet", layer: "core" });
+  }
+  return found;
+}
+
+/** Classify one workspace package with the same client -> CLI -> core precedence. */
+function detectPackageKind(
+  deps: Set<string>,
+  bin: unknown,
+  opts?: { group?: WorkspaceGroupId; runtimeDeps?: Set<string> }
+): { kind: string; icon: string } {
+  const uiLibs = ["react", "react-dom", "vue", "svelte"];
+  if (
+    opts?.group === "packages" &&
+    hasAny(deps, uiLibs) &&
+    !(opts.runtimeDeps && hasAny(opts.runtimeDeps, uiLibs))
+  ) {
+    return { kind: "UI Library", icon: "layers" };
+  }
+  const client = detectClient(deps, deps.has("@tauri-apps/api"));
+  if (client) return { kind: client.label, icon: client.icon };
+  if (bin) return { kind: "CLI Tool", icon: "terminal" };
+  const core = detectCore(deps, "", "", "")[0];
+  return core ? { kind: core.label, icon: core.icon } : { kind: "Library", icon: "box" };
 }
 
 /**
@@ -77,6 +175,9 @@ export function generateWirepulseFromSnapshot(
   options: RepoGenerateOptions = {}
 ): string {
   const preset: RepoPreset = options.preset || "architecture";
+  if ((snapshot.workspacePackages?.length ?? 0) >= 2 && options.workspaces !== false) {
+    return generateMonorepoSource(snapshot, preset);
+  }
   const lowerFiles = snapshot.files.map((f) => f.toLowerCase());
   const deps = new Set<string>();
 
@@ -100,20 +201,9 @@ export function generateWirepulseFromSnapshot(
   };
 
   // --- 1. CLIENT / ENTRYPOINT LAYER ---
-  if (hasAny(deps, ["next"])) {
-    addComp({ id: "web", label: "Next.js App", sublabel: "React SSR / Edge", icon: "browser", color: "cyan", layer: "client", pulse: true });
-  } else if (hasAny(deps, ["expo", "react-native"])) {
-    addComp({ id: "mobile", label: "Mobile App", sublabel: "React Native · Expo", icon: "mobile", color: "cyan", layer: "client", pulse: true });
-  } else if (hasAny(deps, ["react", "react-dom"])) {
-    addComp({ id: "web", label: "React SPA", sublabel: hasAny(deps, ["vite"]) ? "Vite Frontend" : "Web Client", icon: "browser", color: "cyan", layer: "client", pulse: true });
-  } else if (hasAny(deps, ["vue", "nuxt"])) {
-    addComp({ id: "web", label: hasAny(deps, ["nuxt"]) ? "Nuxt App" : "Vue App", sublabel: "Web Client", icon: "browser", color: "emerald", layer: "client", pulse: true });
-  } else if (hasAny(deps, ["svelte", "@sveltejs/kit"])) {
-    addComp({ id: "web", label: "SvelteKit", sublabel: "Web Client", icon: "browser", color: "orange", layer: "client", pulse: true });
-  } else if (hasAny(deps, ["astro"])) {
-    addComp({ id: "web", label: "Astro Site", sublabel: "Islands Web App", icon: "browser", color: "violet", layer: "client", pulse: true });
-  } else if (hasAny(deps, ["electron", "@tauri-apps/api"]) || rustText.includes("tauri")) {
-    addComp({ id: "desktop", label: "Desktop App", sublabel: rustText.includes("tauri") ? "Tauri Native" : "Electron", icon: "browser", color: "cyan", layer: "client", pulse: true });
+  const client = detectClient(deps, rustText.includes("tauri"));
+  if (client) {
+    addComp(client);
   } else if (hasFileMatching(lowerFiles, /(^|\/)docs\/index\.html$/)) {
     addComp({ id: "studio", label: "Web Studio", sublabel: "Browser UI", icon: "browser", color: "cyan", layer: "client", pulse: true });
   }
@@ -127,36 +217,7 @@ export function generateWirepulseFromSnapshot(
   }
 
   // --- 2. CORE / API / ENGINE LAYER ---
-  if (hasAny(deps, ["@modelcontextprotocol/sdk"]) || pyText.includes("mcp")) {
-    addComp({ id: "mcp", label: "MCP Server", sublabel: "JSON-RPC 2.0 Tools", icon: "cpu", color: "violet", badge: "MCP", layer: "core", pulse: true });
-  }
-  if (hasAny(deps, ["express", "fastify", "hono", "koa", "@nestjs/core"])) {
-    const fw = hasAny(deps, ["@nestjs/core"])
-      ? "NestJS"
-      : hasAny(deps, ["hono"])
-        ? "Hono"
-        : hasAny(deps, ["fastify"])
-          ? "Fastify"
-          : "Express";
-    addComp({ id: "api", label: `${fw} API`, sublabel: "Node.js Backend", icon: "server", color: "blue", layer: "core", pulse: true });
-  } else if (pyText.includes("fastapi") || pyText.includes("django") || pyText.includes("flask")) {
-    const fw = pyText.includes("fastapi") ? "FastAPI" : pyText.includes("django") ? "Django" : "Flask";
-    addComp({ id: "api", label: `${fw} Server`, sublabel: "Python API", icon: "server", color: "blue", layer: "core", pulse: true });
-  } else if (goText.includes("gin-gonic") || goText.includes("gofiber") || goText.includes("labstack/echo")) {
-    addComp({ id: "api", label: "Go HTTP API", sublabel: "High-Throughput", icon: "server", color: "cyan", layer: "core", pulse: true });
-  } else if (rustText.includes("axum") || rustText.includes("actix-web")) {
-    addComp({ id: "api", label: "Rust Service", sublabel: rustText.includes("axum") ? "Axum Runtime" : "Actix Web", icon: "cpu", color: "orange", layer: "core", pulse: true });
-  }
-
-  if (hasAny(deps, ["discord.js"]) || pyText.includes("discord")) {
-    addComp({ id: "bot", label: "Discord Bot", sublabel: "Gateway Events", icon: "plug", color: "violet", layer: "core", pulse: true });
-  }
-  if (hasAny(deps, ["graphql", "@apollo/server", "trpc", "@trpc/server"])) {
-    addComp({ id: "gql", label: hasAny(deps, ["@trpc/server"]) ? "tRPC Router" : "GraphQL Layer", sublabel: "Typed Schema", icon: "api", color: "violet", layer: "core" });
-  }
-  if (hasAny(deps, ["three", "@react-three/fiber"])) {
-    addComp({ id: "webgl", label: "3D WebGL Engine", sublabel: "Three.js Shaders", icon: "layers", color: "violet", layer: "core" });
-  }
+  for (const c of detectCore(deps, pyText, goText, rustText)) addComp(c);
 
   // Fallback Core Engine if this is a library/compiler/CLI repo (like wirepulse itself!)
   if (!components.some((c) => c.layer === "core")) {
@@ -328,10 +389,183 @@ export function generateWirepulseFromSnapshot(
   return out.join("\n") + "\n";
 }
 
-async function fetchRawFile(owner: string, repo: string, branch: string, filePath: string): Promise<string | undefined> {
+type WorkspaceGroupId = "apps" | "packages" | "services" | "other";
+
+const WORKSPACE_GROUPS: Array<{ id: WorkspaceGroupId; label: string; color: AccentColor }> = [
+  { id: "apps", label: "Applications", color: "cyan" },
+  { id: "packages", label: "Packages", color: "violet" },
+  { id: "services", label: "Services", color: "blue" },
+  { id: "other", label: "Workspace", color: "emerald" },
+];
+
+// `edge` is also a DSL keyword, so it cannot be a bare node id.
+const RESERVED_IDS = ["node", "edge", "group", "title", "subtitle", "theme", "direction", "speed", "ci", "docker", "more"];
+
+function workspaceGroupOf(dir: string): WorkspaceGroupId {
+  const top = dir.split("/")[0];
+  if (top === "apps" || top === "services") return top;
+  return top === "packages" || top === "libs" ? "packages" : "other";
+}
+
+function toNodeId(name: string, used: Set<string>): string {
+  let base = name.toLowerCase().replace(/^@[^/]*\//, "").replace(/[^a-z0-9_]/g, "_");
+  if (!base || /^[0-9]/.test(base) || RESERVED_IDS.includes(base)) base = `pkg_${base}`;
+  let id = base;
+  for (let n = 2; used.has(id); n++) id = `${base}_${n}`;
+  used.add(id);
+  return id;
+}
+
+/** Keep manifest text from breaking out of a single DSL line. */
+function cleanText(s: string): string {
+  return s.replace(/[\r\n\\=]+/g, " ").trim();
+}
+
+function internalEdges(
+  packages: WorkspacePackage[]
+): Array<{ from: WorkspacePackage; to: WorkspacePackage; priority: number }> {
+  const byName = new Map(packages.map((p) => [p.name, p]));
+  const edges: Array<{ from: WorkspacePackage; to: WorkspacePackage; priority: number }> = [];
+  const seen = new Set<string>();
+  const fields = ["dependencies", "peerDependencies", "devDependencies"] as const;
+  fields.forEach((field, priority) => {
+    for (const from of packages) {
+      for (const name of Object.keys(from[field] ?? {}).sort()) {
+        const to = byName.get(name);
+        const key = `${from.dir}\n${to?.dir}`;
+        if (!to || to === from || seen.has(key)) continue;
+        seen.add(key);
+        edges.push({ from, to, priority });
+      }
+    }
+  });
+  return edges;
+}
+
+function generateMonorepoSource(snapshot: RepoSnapshot, preset: RepoPreset): string {
+  const all = snapshot.workspacePackages ?? [];
+  const incoming = new Map<WorkspacePackage, number>();
+  for (const e of internalEdges(all)) incoming.set(e.to, (incoming.get(e.to) ?? 0) + 1);
+
+  const rank = (p: WorkspacePackage) => WORKSPACE_GROUPS.findIndex((g) => g.id === workspaceGroupOf(p.dir));
+  const sorted = [...all].sort(
+    (a, b) =>
+      rank(a) - rank(b) ||
+      (incoming.get(b) ?? 0) - (incoming.get(a) ?? 0) ||
+      a.name.localeCompare(b.name) ||
+      a.dir.localeCompare(b.dir)
+  );
+
+  const isStack = preset === "stack-card";
+  const unread = snapshot.omittedWorkspaces ?? 0;
+  const total = sorted.length + unread;
+  // A stack card holds 6 nodes in total, so the "+N" node takes one of them.
+  const limit = isStack ? (unread > 0 || sorted.length > 6 ? 5 : 6) : 10;
+  const kept = sorted.slice(0, limit);
+  const hidden = total - kept.length;
+
+  const used = new Set<string>();
+  const nodes = kept.map((pkg) => {
+    const group = workspaceGroupOf(pkg.dir);
+    const runtimeDeps = new Set(Object.keys(pkg.dependencies ?? {}).map((k) => k.toLowerCase()));
+    const deps = new Set(
+      Object.keys({ ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies }).map((k) =>
+        k.toLowerCase()
+      )
+    );
+    return {
+      pkg,
+      group,
+      id: toNodeId(pkg.name, used),
+      color: WORKSPACE_GROUPS.find((g) => g.id === group)!.color,
+      ...detectPackageKind(deps, pkg.bin, { group, runtimeDeps }),
+    };
+  });
+  const byPkg = new Map(nodes.map((n) => [n.pkg, n]));
+  const edges = internalEdges(kept).slice(0, MAX_INTERNAL_EDGES);
+
+  const name = cleanText(snapshot.name);
+  const subtitle = `${total} packages · ${snapshot.workspaceSource || "workspaces"}`;
+  const out: string[] = [];
+  if (snapshot.treeTruncated) {
+    out.push("# Note: GitHub truncated the file tree, so some packages may be missing.");
+  }
+  out.push(
+    `title: ${name} — ${isStack ? "Tech Stack" : "Monorepo Architecture"}`,
+    `subtitle: ${cleanText(subtitle)}`,
+    `theme: auto`,
+    `direction: LR`,
+    `speed: ${isStack ? "slow" : "normal"}`,
+    ``
+  );
+
+  const lowerFiles = snapshot.files.map((f) => f.toLowerCase());
+  const hasCi = !isStack && hasFileMatching(lowerFiles, /^\.github\/workflows\/.+\.ya?ml$/);
+  const hasDocker = !isStack && lowerFiles.includes("dockerfile");
+
+  if (isStack) {
+    out.push(`group stack "Stack Overview" color=violet`);
+  } else {
+    for (const g of WORKSPACE_GROUPS) {
+      if (nodes.some((n) => n.group === g.id) || (g.id === "other" && hidden > 0)) {
+        out.push(`group ${g.id} "${g.label}" color=${g.color}`);
+      }
+    }
+    if (hasCi || hasDocker) out.push(`group infra "Delivery & CI" color=blue`);
+  }
+  out.push("");
+
+  for (const n of nodes) {
+    const parts = [
+      `node ${n.id} "${escapeQuote(cleanText(n.pkg.name))}"`,
+      `sub="${escapeQuote(n.kind)}"`,
+      `icon=${n.icon}`,
+      `color=${n.color}`,
+      `group=${isStack ? "stack" : n.group}`,
+    ];
+    const badge = n.pkg.bin ? "CLI" : n.group === "apps" ? "app" : "";
+    if (badge) parts.push(`badge="${badge}"`);
+    if (n.group === "apps") parts.push(`pulse=true`);
+    out.push(parts.join(" "));
+  }
+  if (hidden > 0) {
+    out.push(`node more "+${hidden} packages" icon=layers color=emerald group=${isStack ? "stack" : "other"}`);
+  }
+  if (hasCi) out.push(`node ci "GitHub Actions" sub="CI / Test Pipeline" icon=check color=emerald badge="CI" group=infra`);
+  if (hasDocker) out.push(`node docker "Docker Image" sub="Container Runtime" icon=box color=blue group=infra`);
+  out.push("");
+
+  for (const e of edges) {
+    const from = byPkg.get(e.from)!;
+    const to = byPkg.get(e.to)!;
+    const dev = e.priority === 2;
+    if (isStack) out.push(`${from.id} -> ${to.id} flow=dash color=${from.color}`);
+    else out.push(`${from.id} -> ${to.id} "${dev ? "dev" : "uses"}" flow=${dev ? "dash" : "packet"} color=${from.color}`);
+  }
+  if (isStack && edges.length === 0) {
+    for (let i = 0; i < nodes.length - 1; i++) {
+      out.push(`${nodes[i].id} -> ${nodes[i + 1].id} flow=dash color=${nodes[i].color}`);
+    }
+  }
+  if (hasCi) {
+    for (const n of nodes) {
+      if (n.group === "apps") out.push(`${n.id} -> ci "verify" flow=dash color=emerald`);
+    }
+  }
+
+  return out.join("\n") + "\n";
+}
+
+async function fetchRawFile(
+  fetchFn: typeof fetch,
+  owner: string,
+  repo: string,
+  branch: string,
+  filePath: string
+): Promise<string | undefined> {
   try {
-    const res = await fetch(
-      `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}/${filePath}`
+    const res = await fetchFn(
+      `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}/${filePath.split("/").map(encodeURIComponent).join("/")}`
     );
     if (!res.ok) return undefined;
     return await res.text();
@@ -356,7 +590,8 @@ export async function analyzeGitHubRepo(
     throw new Error('Enter a valid GitHub repo like "owner/repo" or "https://github.com/owner/repo".');
   }
 
-  const metaRes = await fetch(
+  const fetchFn = options.fetchImpl ?? fetch;
+  const metaRes = await fetchFn(
     `https://api.github.com/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}`,
     { headers: { Accept: "application/vnd.github+json" } }
   );
@@ -381,38 +616,39 @@ export async function analyzeGitHubRepo(
 
   // Fetch file tree (1 API call)
   let files: string[] = [];
+  let allFiles: string[] = [];
+  let treeTruncated = false;
   try {
-    const treeRes = await fetch(
+    const treeRes = await fetchFn(
       `https://api.github.com/repos/${encodeURIComponent(ref.owner)}/${encodeURIComponent(ref.repo)}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
       { headers: { Accept: "application/vnd.github+json" } }
     );
     if (treeRes.ok) {
-      const treeData = (await treeRes.json()) as { tree?: Array<{ path?: string }> };
-      files = (treeData.tree ?? [])
-        .map((t) => t.path || "")
-        .filter(Boolean)
-        .slice(0, 600);
+      const treeData = (await treeRes.json()) as { tree?: Array<{ path?: string }>; truncated?: boolean };
+      allFiles = (treeData.tree ?? []).map((t) => t.path || "").filter(Boolean);
+      files = allFiles.slice(0, 600);
+      treeTruncated = treeData.truncated === true;
     }
   } catch {
     // Non-fatal; continue with manifests
   }
 
-  const lowerSet = new Set(files.map((f) => f.toLowerCase()));
+  const lowerSet = new Set(allFiles.map((f) => f.toLowerCase()));
   const [pkgRaw, reqRaw, goRaw, cargoRaw, composeRaw] = await Promise.all([
     lowerSet.size === 0 || lowerSet.has("package.json")
-      ? fetchRawFile(ref.owner, ref.repo, branch, "package.json")
+      ? fetchRawFile(fetchFn, ref.owner, ref.repo, branch, "package.json")
       : Promise.resolve(undefined),
     lowerSet.has("requirements.txt")
-      ? fetchRawFile(ref.owner, ref.repo, branch, "requirements.txt")
+      ? fetchRawFile(fetchFn, ref.owner, ref.repo, branch, "requirements.txt")
       : lowerSet.has("pyproject.toml")
-        ? fetchRawFile(ref.owner, ref.repo, branch, "pyproject.toml")
+        ? fetchRawFile(fetchFn, ref.owner, ref.repo, branch, "pyproject.toml")
         : Promise.resolve(undefined),
-    lowerSet.has("go.mod") ? fetchRawFile(ref.owner, ref.repo, branch, "go.mod") : Promise.resolve(undefined),
-    lowerSet.has("cargo.toml") ? fetchRawFile(ref.owner, ref.repo, branch, "cargo.toml") : Promise.resolve(undefined),
+    lowerSet.has("go.mod") ? fetchRawFile(fetchFn, ref.owner, ref.repo, branch, "go.mod") : Promise.resolve(undefined),
+    lowerSet.has("cargo.toml") ? fetchRawFile(fetchFn, ref.owner, ref.repo, branch, "cargo.toml") : Promise.resolve(undefined),
     lowerSet.has("docker-compose.yml")
-      ? fetchRawFile(ref.owner, ref.repo, branch, "docker-compose.yml")
+      ? fetchRawFile(fetchFn, ref.owner, ref.repo, branch, "docker-compose.yml")
       : lowerSet.has("compose.yml")
-        ? fetchRawFile(ref.owner, ref.repo, branch, "compose.yml")
+        ? fetchRawFile(fetchFn, ref.owner, ref.repo, branch, "compose.yml")
         : Promise.resolve(undefined),
   ]);
 
@@ -422,6 +658,27 @@ export async function analyzeGitHubRepo(
       packageJson = JSON.parse(pkgRaw) as RepoSnapshot["packageJson"];
     } catch {
       // ignore malformed package.json
+    }
+  }
+
+  let pnpmWorkspaceText: string | undefined;
+  let workspacePackages: WorkspacePackage[] | undefined;
+  let workspaceSource: string | undefined;
+  let omittedWorkspaces: number | undefined;
+  if (options.workspaces !== false) {
+    if (allFiles.includes("pnpm-workspace.yaml")) {
+      pnpmWorkspaceText = await fetchRawFile(fetchFn, ref.owner, ref.repo, branch, "pnpm-workspace.yaml");
+    }
+    const dirs = discoverWorkspaceDirs(allFiles, resolveWorkspaceGlobs(packageJson, pnpmWorkspaceText));
+    if (dirs.length >= 2) {
+      const collected = await collectWorkspacePackages(
+        dirs,
+        (file) => fetchRawFile(fetchFn, ref.owner, ref.repo, branch, file),
+        { limit: MAX_WORKSPACE_PACKAGES, concurrency: FETCH_CONCURRENCY }
+      );
+      workspacePackages = collected.packages;
+      omittedWorkspaces = collected.omitted;
+      workspaceSource = describeWorkspaceSource(packageJson, pnpmWorkspaceText);
     }
   }
 
@@ -436,6 +693,11 @@ export async function analyzeGitHubRepo(
       goModText: goRaw,
       cargoTomlText: cargoRaw,
       dockerComposeText: composeRaw,
+      pnpmWorkspaceText,
+      workspacePackages,
+      workspaceSource,
+      omittedWorkspaces,
+      treeTruncated,
     },
     options
   );

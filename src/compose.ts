@@ -1,4 +1,4 @@
-import type { AccentColor } from "./types.js";
+import type { AccentColor, ImportResult, ImportWarning } from "./types.js";
 
 export interface ComposeService {
   name: string;
@@ -117,8 +117,13 @@ function extractHostPort(portSpec: string): string | undefined {
 /**
  * Zero-dependency parser for the core subset of Docker Compose YAML
  * (`services`, `image`, `depends_on`, `ports`, named volumes, and networks).
+ *
+ * Pass `warnings` to collect the lines whose meaning is lost in conversion.
  */
-export function parseDockerCompose(yamlText: string): ComposeService[] {
+export function parseDockerCompose(
+  yamlText: string,
+  warnings: ImportWarning[] = []
+): ComposeService[] {
   const lines = yamlText.replace(/\r\n/g, "\n").split("\n");
   const services: ComposeService[] = [];
 
@@ -163,7 +168,26 @@ export function parseDockerCompose(yamlText: string): ComposeService[] {
     pendingPort = null;
   };
 
-  for (const rawLine of lines) {
+  let lineNo = 0;
+  const dependencyRefs: Array<{ name: string; line: number; source: string }> = [];
+  const warn = (message: string): void => {
+    warnings.push({ line: lineNo, message, source: lines[lineNo - 1].trim() });
+  };
+  const addDependency = (name: string): void => {
+    current?.dependsOn.push(name);
+    dependencyRefs.push({ name, line: lineNo, source: lines[lineNo - 1].trim() });
+  };
+
+  // `include` may appear before or after `services:`, so scan every line.
+  for (const [index, rawLine] of lines.entries()) {
+    if (/^include\s*:/.test(rawLine)) {
+      lineNo = index + 1;
+      warn("Top-level `include` is not followed; included services are missing");
+    }
+  }
+
+  for (const [index, rawLine] of lines.entries()) {
+    lineNo = index + 1;
     const trimmed = rawLine.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
 
@@ -198,6 +222,10 @@ export function parseDockerCompose(yamlText: string): ComposeService[] {
       current = { name, ports: [], dependsOn: [], volumes: [], networks: [] };
       propertyIndent = null;
       services.push(current);
+      const inline = clean.slice(clean.indexOf(":") + 1).trim();
+      if (inline && !/^&\S+$/.test(inline)) {
+        warn(`Inline definition of service \`${name}\` is not parsed`);
+      }
       section = null;
       dependsOnChildIndent = null;
       portItemIndent = null;
@@ -209,23 +237,43 @@ export function parseDockerCompose(yamlText: string): ComposeService[] {
     if (indent > serviceIndent) {
       if (section && (indent > sectionIndent || (indent === sectionIndent && /^-\s/.test(clean)))) {
         if (section === "networks" || section === "depends_on") {
-          const names = section === "networks" ? current.networks : current.dependsOn;
+          const add =
+            section === "networks"
+              ? (name: string) => current!.networks.push(name)
+              : addDependency;
           if (dependsOnChildIndent === null) {
             dependsOnChildIndent = indent;
           }
           if (indent === dependsOnChildIndent) {
             const listMatch = /^-\s*(.+)$/.exec(clean);
             if (listMatch) {
-              names.push(stripQuotes(listMatch[1]));
+              add(stripQuotes(listMatch[1]));
               continue;
             }
-            const mapMatch = /^([A-Za-z0-9_.-]+)\s*:/.exec(clean);
+            const mapMatch = /^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(clean);
             if (mapMatch) {
-              names.push(mapMatch[1]);
+              add(mapMatch[1]);
+              const rest = mapMatch[2].trim();
+              if (section === "depends_on" && rest && !/^&\S+$/.test(rest)) {
+                warn(`Inline \`depends_on\` options for \`${mapMatch[1]}\` are not represented in the diagram`);
+              }
               continue;
             }
           }
-          // Ignore nested long-form keys (e.g. condition, restart, required)
+          // Nested long-form keys are dropped; report the ones that change behavior.
+          if (section === "depends_on") {
+            const option = /^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(clean);
+            const isDefault =
+              option &&
+              ({ condition: "service_started", restart: "false", required: "true" } as Record<string, string>)[
+                option[1]
+              ] === stripQuotes(option[2]);
+            if (indent === dependsOnChildIndent) {
+              warn("Unparsed `depends_on` entry ignored");
+            } else if (!isDefault) {
+              warn(`\`depends_on\` option \`${option ? option[1] : clean}\` is not represented in the diagram`);
+            }
+          }
           continue;
         } else if (section === "volumes") {
           const listMatch = /^-\s*(.+)$/.exec(clean);
@@ -293,6 +341,16 @@ export function parseDockerCompose(yamlText: string): ComposeService[] {
       if (propertyIndent === null && /^[A-Za-z0-9_.-]+\s*:/.test(clean)) propertyIndent = indent;
       if (indent !== propertyIndent) continue;
 
+      const lost = /^(<<|links|external_links|extends|network_mode|volumes_from)\s*:/.exec(clean);
+      if (lost) {
+        warn(`\`${lost[1]}\` is not supported; its relationships or settings are missing`);
+      }
+      const flow = /^(depends_on|ports|networks|volumes)\s*:\s*(\S.*)$/.exec(clean);
+      // Inline forms the branches below read: `[...]` for everything except ports.
+      if (flow && !/^&\S+$/.test(flow[2]) && (flow[1] === "ports" || !/^\[.*\]$/.test(flow[2]))) {
+        warn(`Inline \`${flow[1]}\` value is not parsed`);
+      }
+
       const volumesMatch = /^volumes\s*:\s*\[(.*)\]$/.exec(clean);
       if (volumesMatch) {
         for (const item of volumesMatch[1].split(",")) readShortVolume(item);
@@ -327,7 +385,7 @@ export function parseDockerCompose(yamlText: string): ComposeService[] {
         if (inlineMatch) {
           for (const item of inlineMatch[1].split(",")) {
             const dep = stripQuotes(item);
-            if (dep) current.dependsOn.push(dep);
+            if (dep) addDependency(dep);
           }
           section = null;
         } else {
@@ -353,6 +411,14 @@ export function parseDockerCompose(yamlText: string): ComposeService[] {
 
   flushPendingPort();
   flushPendingVolume();
+
+  const known = new Set(services.map((s) => s.name));
+  for (const { name, line, source } of dependencyRefs) {
+    if (!known.has(name)) {
+      warnings.push({ line, message: `Dependency \`${name}\` is not a defined service; edge dropped`, source });
+    }
+  }
+  warnings.sort((a, b) => a.line - b.line);
   return services;
 }
 
@@ -388,7 +454,18 @@ export function convertComposeToWirepulse(
   yamlText: string,
   options: ComposeConvertOptions = {}
 ): string {
-  const services = parseDockerCompose(yamlText);
+  return convertComposeWithWarnings(yamlText, options).source;
+}
+
+/**
+ * Same conversion as `convertComposeToWirepulse`, but also reports lossy lines.
+ */
+export function convertComposeWithWarnings(
+  yamlText: string,
+  options: ComposeConvertOptions = {}
+): ImportResult {
+  const warnings: ImportWarning[] = [];
+  const services = parseDockerCompose(yamlText, warnings);
   if (services.length === 0) {
     throw new Error("No Docker Compose services found. Ensure the file contains a top-level `services:` block.");
   }
@@ -475,5 +552,5 @@ export function convertComposeToWirepulse(
     out.push(...edges);
   }
 
-  return out.join("\n") + "\n";
+  return { source: out.join("\n") + "\n", warnings };
 }

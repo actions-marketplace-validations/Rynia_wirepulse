@@ -94,6 +94,16 @@ function parseNodeToken(token) {
 function escapeQuote(s) {
     return s.replace(/"/g, '\\"');
 }
+const ARROW_RE = /<-->|<==>|<-\.->|-->|==>|-\.->|---/;
+/** True when an arrow remains outside node labels, i.e. a chained `A --> B --> C`. */
+function hasExtraArrow(token) {
+    const bare = token.replace(/"[^"]*"|\[[^\]]*\]|\([^)]*\)|\{[^}]*\}/g, "");
+    return ARROW_RE.test(bare);
+}
+/** True when `parseNodeToken` would fall back to mangling the token into an id. */
+function isUnparsedToken(token) {
+    return !parseNodeToken(token).label && !/^[a-zA-Z0-9_-]+$/.test(token.trim());
+}
 /**
  * Detect whether a text string looks like a Mermaid flowchart/graph definition.
  */
@@ -105,6 +115,14 @@ export function isMermaidSource(source) {
  * with automatic semantic icon & color inference.
  */
 export function convertMermaidToWirepulse(mermaidSource, options = {}) {
+    return convertMermaidWithWarnings(mermaidSource, options).source;
+}
+/**
+ * Same conversion as `convertMermaidToWirepulse`, but also reports every input
+ * line that was skipped or could not be converted faithfully.
+ */
+export function convertMermaidWithWarnings(mermaidSource, options = {}) {
+    const warnings = [];
     const lines = mermaidSource.split(/\r?\n/);
     let direction = "LR";
     const groups = [];
@@ -142,18 +160,33 @@ export function convertMermaidToWirepulse(mermaidSource, options = {}) {
         nodes.set(parsed.id, node);
         return node;
     };
-    for (const rawLine of lines) {
+    for (const [index, rawLine] of lines.entries()) {
+        const warn = (message) => {
+            warnings.push({ line: index + 1, message, source: rawLine.trim() });
+        };
+        if (rawLine.trim().startsWith("%%{")) {
+            warn("Mermaid init directive ignored");
+        }
         const line = rawLine.replace(/%%.*$/, "").trim();
         if (!line)
             continue;
         // Skip Mermaid styling / classDef directives
-        if (/^(?:classDef|class|style|linkStyle|click)\s+/i.test(line))
+        const directive = /^(classDef|class|style|linkStyle|click)\s+/i.exec(line);
+        if (directive) {
+            warn(`Unsupported \`${directive[1]}\` directive ignored`);
             continue;
+        }
         // Header: flowchart LR / graph TD
         const dirMatch = /^(?:flowchart|graph)\s+(LR|RL|TD|TB|BT)\b/i.exec(line);
         if (dirMatch) {
             const dir = dirMatch[1].toUpperCase();
             direction = dir === "TD" || dir === "TB" || dir === "BT" ? "TB" : "LR";
+            if (dir === "BT" || dir === "RL") {
+                warn(`Direction ${dir} is not supported; using ${direction}`);
+            }
+            if (line.slice(dirMatch[0].length).replace(/;/g, "").trim()) {
+                warn("Statements after the header on the same line ignored");
+            }
             continue;
         }
         // Subgraph start
@@ -212,6 +245,15 @@ export function convertMermaidToWirepulse(mermaidSource, options = {}) {
             // Support chained `A & B --> C` splits
             const fromParts = fromRaw.split(/\s*&\s*/).filter(Boolean);
             const toParts = toRaw.split(/\s*&\s*/).filter(Boolean);
+            if (hasExtraArrow(fromRaw) || hasExtraArrow(toRaw)) {
+                warn("Chained edges are not supported; write one edge per line");
+            }
+            else {
+                for (const token of [...fromParts, ...toParts]) {
+                    if (isUnparsedToken(token))
+                        warn(`Unrecognized node syntax: ${token.trim()}`);
+                }
+            }
             const bidir = arrow.startsWith("<");
             const flow = arrow.includes(".") ? "dash" : arrow.includes("=") ? "pulse" : arrow === "---" ? "solid" : "packet";
             for (const fp of fromParts) {
@@ -232,7 +274,16 @@ export function convertMermaidToWirepulse(mermaidSource, options = {}) {
         }
         // Standalone node declaration inside or outside subgraph
         if (/^[a-zA-Z0-9_-]+(?:\[|\(|\{)/.test(line) || /^[a-zA-Z0-9_-]+$/.test(line)) {
+            if (isUnparsedToken(line)) {
+                warn("Unrecognized statement; converted to a placeholder node");
+            }
+            else if (/^(?:flowchart|graph)$/i.test(line)) {
+                warn("Header without direction converted to a node");
+            }
             ensureNode(line, activeGroup);
+        }
+        else {
+            warn("Unrecognized statement ignored");
         }
     }
     // Serialize to clean `.wp` DSL
@@ -274,5 +325,5 @@ export function convertMermaidToWirepulse(mermaidSource, options = {}) {
             out.push(parts.join(" "));
         }
     }
-    return out.join("\n") + "\n";
+    return { source: out.join("\n") + "\n", warnings };
 }

@@ -1,6 +1,6 @@
 export { ICON_NAMES } from "./icons.js";
 export { layoutDiagram } from "./layout.js";
-export { convertMermaidToWirepulse, isMermaidSource } from "./mermaid.js";
+export { convertMermaidToWirepulse, convertMermaidWithWarnings, isMermaidSource } from "./mermaid.js";
 export { parseDiagram, updateNodeGridInSource } from "./parser.js";
 export {
   analyzeGitHubRepo,

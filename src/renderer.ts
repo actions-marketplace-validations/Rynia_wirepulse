@@ -1,5 +1,6 @@
 import { getIconMarkup } from "./icons.js";
 import { layoutDiagram } from "./layout.js";
+import { measureNode } from "./text-metrics.js";
 import { ACCENT_NAMES, buildThemeCss } from "./themes.js";
 import type {
   DiagramSpec,
@@ -24,7 +25,7 @@ function speedToSeconds(speed: FlowSpeed, multiplier = 1): number {
   return Number((base / Math.max(0.25, Math.min(4, multiplier))).toFixed(2));
 }
 
-function estimateTextWidth(text: string, charPx: number): number {
+function legacyWidth(text: string, charPx: number): number {
   return Math.ceil(text.length * charPx);
 }
 
@@ -220,8 +221,13 @@ export function renderSvg(spec: DiagramSpec, options: RenderOptions = {}): strin
 
   const ariaLabel = escXml(spec.title || "Animated Architecture Diagram");
 
+  // Grid pitch for the Studio's drag-to-move
+  const stepAttrs =
+    (layout.stepX ? ` data-wp-step-x="${layout.stepX}"` : "") +
+    (layout.stepY ? ` data-wp-step-y="${layout.stepY}"` : "");
+
   return [
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${layout.width} ${layout.height}" width="${layout.width}" height="${layout.height}" role="img" aria-label="${ariaLabel}" class="wp-root">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${layout.width} ${layout.height}" width="${layout.width}" height="${layout.height}" role="img" aria-label="${ariaLabel}" class="wp-root"${stepAttrs}>`,
     `  <title>${ariaLabel}</title>`,
     defs,
     styleBlock,
@@ -263,7 +269,7 @@ function renderHeader(spec: DiagramSpec, width: number): string {
 
 function renderGroup(lg: LayoutGroup): string {
   const col = lg.group.color;
-  const labelW = Math.max(64, estimateTextWidth(lg.group.label, 7.2) + 20);
+  const labelW = Math.max(64, legacyWidth(lg.group.label, 7.2) + 20);
   return `  <g class="wp-group" data-group-id="${escXml(lg.group.id)}">
     <rect x="${lg.x}" y="${lg.y}" width="${lg.width}" height="${lg.height}" rx="14" class="wp-group-rect" stroke="var(--wp-${col})" stroke-opacity="0.42" />
     <rect x="${lg.x + 14}" y="${lg.y - 10}" width="${labelW}" height="20" rx="6" fill="var(--wp-bg)" stroke="var(--wp-${col})" stroke-width="1" stroke-opacity="0.5" />
@@ -344,7 +350,7 @@ function renderEdge(
 
   // Edge pill label
   if (edge.label) {
-    const labelW = Math.max(44, estimateTextWidth(edge.label, 6.4) + 16);
+    const labelW = Math.max(44, legacyWidth(edge.label, 6.4) + 16);
     const labelH = 20;
     layers.push(
       `    <rect x="${Math.round(labelX - labelW / 2)}" y="${Math.round(labelY - labelH / 2)}" width="${labelW}" height="${labelH}" rx="6" class="wp-edge-label-bg" />`,
@@ -363,7 +369,7 @@ function renderNode(ln: LayoutNode): string {
 
   const badgeMarkup = node.badge
     ? (() => {
-        const bw = Math.max(38, estimateTextWidth(node.badge, 6.2) + 14);
+        const bw = Math.max(38, legacyWidth(node.badge, 6.2) + 14);
         const bx = x + width - bw - 12;
         const by = y - 9;
         return `
@@ -378,26 +384,31 @@ function renderNode(ln: LayoutNode): string {
     <circle cx="${x + width - 14}" cy="${y + height - 14}" r="3.2" fill="var(--wp-${col})" filter="url(#wp-glow)" />`
     : "";
 
-  const titleY = node.sublabel ? y + 34 : y + 43;
-  const maxTitleChars = 19;
-  const displayTitle =
-    node.label.length > maxTitleChars
-      ? `${node.label.slice(0, maxTitleChars - 1)}…`
-      : node.label;
-  const displaySub =
-    node.sublabel && node.sublabel.length > 22
-      ? `${node.sublabel.slice(0, 21)}…`
-      : node.sublabel;
+  const fallback =
+    !ln.titleLines || (node.sublabel && !ln.subLine) ? measureNode(node) : undefined;
+  const titleLines = ln.titleLines ?? fallback!.titleLines;
+  const subLine = ln.subLine ?? fallback?.subLine;
+
+  const twoLines = titleLines.length > 1;
+  const titleOffsets = twoLines ? (subLine ? [34, 51] : [39, 56]) : [subLine ? 34 : 43];
+  const titleMarkup = titleLines
+    .map(
+      (line, i) =>
+        `<text x="${x + 64}" y="${y + titleOffsets[i]}" class="wp-node-title">${escXml(line)}</text>`
+    )
+    .join("\n    ");
+  const subY = y + (twoLines ? 69 : 52);
+  const iconY = y + Math.floor((height - 42) / 2);
 
   return `  <g class="wp-node" data-node-id="${escXml(node.id)}" data-col="${ln.col}" data-row="${ln.row}">
     <rect x="${x}" y="${y}" width="${width}" height="${height}" rx="12" class="wp-node-card" />
     <rect x="${x}" y="${y + 12}" width="3.5" height="${height - 24}" rx="1.75" fill="var(--wp-${col})" />
-    <rect x="${x + 14}" y="${y + 17}" width="40" height="40" rx="10" fill="var(--wp-${col}-soft)" stroke="var(--wp-${col})" stroke-width="1" stroke-opacity="0.38" />
-    <g transform="translate(${x + 22}, ${y + 25})" fill="none" stroke="var(--wp-${col})" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="${x + 14}" y="${iconY}" width="40" height="40" rx="10" fill="var(--wp-${col}-soft)" stroke="var(--wp-${col})" stroke-width="1" stroke-opacity="0.38" />
+    <g transform="translate(${x + 22}, ${iconY + 8})" fill="none" stroke="var(--wp-${col})" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
       ${iconSvg}
     </g>
-    <text x="${x + 64}" y="${titleY}" class="wp-node-title">${escXml(displayTitle)}</text>
-    ${displaySub ? `<text x="${x + 64}" y="${y + 52}" class="wp-node-sub">${escXml(displaySub)}</text>` : ""}
+    ${titleMarkup}
+    ${subLine ? `<text x="${x + 64}" y="${subY}" class="wp-node-sub">${escXml(subLine)}</text>` : ""}
     ${badgeMarkup}
     ${pulseMarkup}
   </g>`;
