@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -75,6 +76,46 @@ api <-> db "SQL" flow=dash curve=ortho
     assert.equal(spec.nodes[2].row, 0);
   });
 
+  it("merges JSON nodes and creates undeclared edge endpoints like the DSL", () => {
+    const { spec, errors } = parseDiagram(JSON.stringify({
+      nodes: [{ id: "api", label: "Old" }, { id: "api", label: "API" }],
+      edges: [{ from: "api", to: "db" }, { from: "db", to: "cache" }],
+    }));
+    assert.deepEqual(errors, []);
+    assert.deepEqual(spec.nodes.map(({ id, label, icon, color }) => ({ id, label, icon, color })), [
+      { id: "api", label: "API", icon: "box", color: "cyan" },
+      { id: "db", label: "db", icon: "box", color: "slate" },
+      { id: "cache", label: "cache", icon: "box", color: "slate" },
+    ]);
+    assert.deepEqual(spec.edges.map(({ from, to }) => [from, to]), [["api", "db"], ["db", "cache"]]);
+    const svg = renderSvg(spec);
+    assert.match(svg, /data-node-id="db"/);
+    assert.match(svg, /data-node-id="cache"/);
+    assert.equal((svg.match(/class="wp-edge" /g) ?? []).length, 2);
+    assert.equal(validateSvg(svg).githubSafe, true);
+  });
+
+  it("reports malformed JSON entries by collection and index without dropping valid entries", () => {
+    const { spec, errors } = parseDiagram(JSON.stringify({
+      groups: [null, { id: "team" }, { label: "Missing" }],
+      nodes: [{ id: "api" }, {}, 42],
+      edges: [{ from: "api", to: "db" }, { from: "api" }, null],
+    }));
+    assert.deepEqual(errors.map(({ message }) => message.match(/(?:groups|nodes|edges)\[\d+\]/)?.[0]), [
+      "groups[0]", "groups[2]", "nodes[1]", "nodes[2]", "edges[1]", "edges[2]",
+    ]);
+    assert.deepEqual(spec.groups.map(({ id }) => id), ["team"]);
+    assert.deepEqual(spec.nodes.map(({ id }) => id), ["api", "db"]);
+    assert.equal(spec.edges.length, 1);
+  });
+
+  it("reports JSON collections that are not arrays", () => {
+    const { errors } = parseDiagram(JSON.stringify({ groups: {}, nodes: "api", edges: null }));
+    assert.deepEqual(errors.map(({ message }) => message), [
+      "groups must be an array.", "nodes must be an array.", "edges must be an array.",
+    ]);
+  });
+
   it("parses JSON diagram specs cleanly", () => {
     const json = JSON.stringify({
       title: "JSON Spec",
@@ -100,6 +141,67 @@ api <-> db "SQL" flow=dash curve=ortho
     assert.ok(updated2.includes('node db "DB" col=3 row=2'));
   });
 
+  it("moves only the exact node id and preserves dollar sequences, comments, and CRLF", () => {
+    const gateway = 'node api-gateway "Gateway" col=1 row=0';
+    const api = '  node api "API $& $$ $1" sub="col=1"';
+    const comment = '\t # keep col=7 row=8 at=1,2 x=3 y=4 $&';
+    const src = `${gateway}\r\n${api}${comment}\r\napi -> api-gateway\r\n`;
+    const updated = updateNodeGridInSource(src, "api", 2, 1);
+    assert.equal(updated, `${gateway}\r\n${api} col=2 row=1${comment}\r\napi -> api-gateway\r\n`);
+
+    const { spec, errors } = parseDiagram(updated);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(spec.nodes.map(({ id, col, row }) => [id, col, row]), [
+      ["api-gateway", 1, 0], ["api", 2, 1],
+    ]);
+    assert.equal(spec.nodes[1].label, "API $& $$ $1");
+    assert.equal(spec.nodes[1].sublabel, "col=1");
+  });
+
+  it("leaves coordinate-like text inside both quote styles alone, including escaped quotes", () => {
+    const prefix = String.raw`node api "API \" # at=1,2 x=3 y=4 col=5 row=6" sub='it\'s # col=1 row=2' custom-col=8`;
+    const src = `${prefix} row=4# tail\n`;
+    assert.equal(updateNodeGridInSource(src, "api", 2, 1), `${prefix} row=1 col=2# tail\n`);
+  });
+
+  it("replaces grid coordinates and clears alternate and absolute positioning attributes", () => {
+    const src = '\tNODE api color=cyan COL=-3 x=1e2 row=5.5 at=-1,2 y=-.5 icon=server';
+    const updated = updateNodeGridInSource(src, "api", 2, 1);
+    assert.equal(updated, '\tNODE api color=cyan COL=2 row=1 icon=server');
+    const { spec, errors } = parseDiagram(updated);
+    assert.deepEqual(errors, []);
+    const { col, row, x, y } = spec.nodes[0];
+    assert.deepEqual([col, row, x, y], [2, 1, undefined, undefined]);
+  });
+
+  it("updates later quoted coordinate keys that the parser treats as attributes", () => {
+    const src = 'node api col=1 "col"=7 row=0';
+    const { spec, errors } = parseDiagram(updateNodeGridInSource(src, "api", 2, 1));
+    assert.deepEqual(errors, []);
+    const { col, row } = spec.nodes[0];
+    assert.deepEqual([col, row], [2, 1]);
+  });
+
+  it("clears decoded positioning aliases without changing other source text", () => {
+    const prefix = String.raw`node api "API \" $& $$ $1" sub='it\'s # at=9,8'`;
+    const src = `# header\r\n${prefix} 'r'ow=7 "at=9,8" 'X'=30 y"=40"\t# tail\nnode db\r\n`;
+    const updated = updateNodeGridInSource(src, "api", 2, 1);
+    const { spec, errors } = parseDiagram(updated);
+    assert.deepEqual(errors, []);
+    const { col, row, x, y } = spec.nodes[0];
+    assert.deepEqual([col, row, x, y], [2, 1, undefined, undefined]);
+    assert.equal(updated, `# header\r\n${prefix} row=1 col=2\t# tail\nnode db\r\n`);
+  });
+
+  it("matches ids containing punctuation literally and leaves unmatched source unchanged", () => {
+    const src = 'node api.v2-extra col=8\nnode api.v2+ "API"\r\n# node api\napi -> api.v2+';
+    assert.equal(updateNodeGridInSource(src, "api", 2, 1), src);
+    assert.equal(
+      updateNodeGridInSource(src, "api.v2+", 2, 1),
+      'node api.v2-extra col=8\nnode api.v2+ "API" col=2 row=1\r\n# node api\napi -> api.v2+',
+    );
+  });
+
   it("reports line-numbered syntax diagnostics on unknown lines", () => {
     const { errors } = parseDiagram("theme: unknown-theme\nbogus statement here");
     assert.equal(errors.length, 2);
@@ -109,6 +211,95 @@ api <-> db "SQL" flow=dash curve=ortho
 });
 
 describe("layoutDiagram", () => {
+  for (const direction of ["LR", "TB"]) {
+    it(`keeps non-members outside the group box during ${direction} sweeps`, () => {
+      const { spec } = parseDiagram(`
+direction: ${direction}
+group g "Group"
+node a0 "A0" group=g
+node a1 "A1" group=g
+node a2 "A2"
+node b0 "B0" group=g
+node b1 "B1" group=g
+node b2 "B2"
+a0 -> b0
+a0 -> b1
+a1 -> b2
+a2 -> b1
+`);
+      const { nodes, groups: [box] } = layoutDiagram(spec);
+      for (const id of ["a2", "b2"]) {
+        const node = nodes.find((n) => n.node.id === id)!;
+        assert.ok(
+          node.x + node.width <= box.x || node.x >= box.x + box.width ||
+          node.y + node.height <= box.y || node.y >= box.y + box.height,
+          `${id} overlaps group g`
+        );
+      }
+    });
+
+    it(`reduces adjacent edge crossings deterministically in ${direction}`, () => {
+      const { spec } = parseDiagram(`
+direction: ${direction}
+group clients "Clients"
+node a "A" group=clients
+node b "B" group=clients
+node c "C" group=clients
+node d "D" group=clients
+node e "E" group=clients
+node f "F" group=clients
+node x "X"
+node y "Y"
+node z "Z"
+a -> x
+b -> y
+c -> z
+d -> x
+e -> y
+f -> z
+`);
+      const layout = layoutDiagram(spec);
+      assert.deepEqual(layoutDiagram(spec), layout);
+      const cross = (id: string) => {
+        const node = layout.nodes.find((n) => n.node.id === id)!;
+        return direction === "LR" ? node.row : node.col;
+      };
+      // The original forward pass leaves b-d, c-d and c-e crossing.
+      let crossings = 0;
+      for (const [i, a] of spec.edges.entries()) {
+        for (const b of spec.edges.slice(i + 1)) {
+          if ((cross(a.from) - cross(b.from)) * (cross(a.to) - cross(b.to)) < 0) crossings++;
+        }
+      }
+      assert.equal(crossings, 0);
+      assert.equal(layout.nodes.filter((n) => n.node.group === "clients").length, 6);
+    });
+  }
+
+  it("keeps the geometry of a simple chain and respects pinned positions", () => {
+    const { spec } = parseDiagram(`
+node a "A"
+node b "B"
+node c "C"
+a -> b
+b -> c
+`);
+    assert.deepEqual(layoutDiagram(spec).nodes.map((n) => [n.x, n.y]), [
+      [48, 36], [364, 36], [680, 36],
+    ]);
+    const pinned = parseDiagram(`
+node a "A" row=0
+node b "B" row=1
+node c "C" col=1 row=0
+node d "D" col=1 row=1
+a -> d
+b -> c
+`);
+    assert.deepEqual(layoutDiagram(pinned.spec).nodes.map((n) => [n.col, n.row]), [
+      [0, 0], [0, 1], [1, 0], [1, 1],
+    ]);
+  });
+
   it("handles cyclic graphs without infinite loops and computes group bounds", () => {
     const { spec } = parseDiagram(`
 group g1 "Ring" color=cyan
@@ -215,7 +406,70 @@ a -> b "x & y"
   });
 });
 
+function studioToken(html: string): string {
+  const token = html.match(/"apiToken":"([0-9a-f]{64})"/)?.[1];
+  assert.ok(token, "Studio HTML is missing the session token");
+  return token;
+}
+
+/** node:http instead of fetch, so tests can forge Host and Origin. */
+function rawRequest(
+  url: string,
+  method: string,
+  headers: Record<string, string>,
+  body?: string
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method, headers }, (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode ?? 0));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
 describe("Studio HTTP server", () => {
+  it("only lets its own page write to disk (CSRF / DNS rebinding)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wp-studio-"));
+    const filePath = path.join(dir, "diagram.wp");
+    fs.writeFileSync(filePath, "original", "utf8");
+    const studio = await startStudioServer({ port: 0, version: "0.1.0", filePath });
+    try {
+      const token = studioToken(await (await fetch(studio.url)).text());
+      const valid = {
+        Origin: studio.url,
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Wirepulse-Token": token,
+      };
+      const save = (headers: Record<string, string>) =>
+        rawRequest(`${studio.url}/api/save`, "POST", headers, JSON.stringify({ source: "changed" }));
+
+      const { "X-Wirepulse-Token": _, ...noToken } = valid;
+      const attacks: Array<[string, Record<string, string>]> = [
+        ["foreign Origin", { ...valid, Origin: "https://evil.test" }],
+        ["opaque Origin", { ...valid, Origin: "null" }],
+        ["text/plain", { ...valid, "Content-Type": "text/plain" }],
+        ["form post", { ...valid, "Content-Type": "application/x-www-form-urlencoded" }],
+        ["no token", noToken],
+        ["wrong token", { ...valid, "X-Wirepulse-Token": "0".repeat(64) }],
+        ["rebound Host", { ...valid, Host: "evil.test", Origin: "http://evil.test" }],
+      ];
+      for (const [name, headers] of attacks) {
+        assert.equal(await save(headers), 403, name);
+        assert.equal(fs.readFileSync(filePath, "utf8"), "original", name);
+      }
+      // The page itself must not be readable through a rebound name, or the token leaks.
+      assert.equal(await rawRequest(studio.url, "GET", { Host: "evil.test" }), 403);
+
+      assert.equal(await save(valid), 200);
+      assert.equal(fs.readFileSync(filePath, "utf8"), "changed");
+    } finally {
+      await studio.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("serves studio HTML and responds cleanly to /api/health, /api/render, and /api/move-node", async () => {
     const studio = await startStudioServer({ port: 0, version: "0.1.0" });
     try {
@@ -230,9 +484,14 @@ describe("Studio HTTP server", () => {
       const health = (await healthRes.json()) as { ok: boolean };
       assert.equal(health.ok, true);
 
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Wirepulse-Token": studioToken(html),
+      };
+
       const renderRes = await fetch(`${studio.url}/api/render`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           source: TEMPLATES[0].source,
           previewMode: "dark",
@@ -250,7 +509,7 @@ describe("Studio HTTP server", () => {
 
       const moveRes = await fetch(`${studio.url}/api/move-node`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           source: TEMPLATES[0].source,
           nodeId: "agent",
@@ -917,8 +1176,7 @@ describe("import warnings", () => {
     ].join("\n");
     const { source, warnings } = convertComposeWithWarnings(compose);
     assert.equal(source, convertComposeToWirepulse(compose));
-    assert.deepEqual(warnings.map((w) => w.line), [4, 8, 9, 13]);
-    assert.match(warnings[1].message, /condition/);
+    assert.deepEqual(warnings.map((w) => w.line), [4, 9, 13]);
   });
 
   it("stays silent for a clean Compose file", () => {
@@ -1171,18 +1429,82 @@ describe("Monorepo workspaces (v0.6.0)", () => {
     }
   });
 
-  it("warns on inline depends_on mappings in Docker Compose", () => {
+  it("keeps depends_on conditions as edge labels", () => {
+    const compose = [
+      "services:",
+      "  api:",
+      "    image: node",
+      "    depends_on:",
+      "      db:",
+      "        condition: service_healthy",
+      "        restart: false",
+      "      migrate:",
+      '        condition: "service_completed_successfully"',
+      "      cache: { condition: service_healthy, required: true }",
+      "      events: { condition: service_started }",
+      "      auth:",
+      "        condition: service_started",
+      "  worker:",
+      "    image: node",
+      "    depends_on: [db, cache]",
+      "  db:",
+      "    image: postgres",
+      "  migrate:",
+      "    image: flyway",
+      "  cache:",
+      "    image: redis",
+      "  events:",
+      "    image: rabbitmq",
+      "  auth:",
+      "    image: keycloak",
+    ].join("\n");
+    const { source, warnings } = convertComposeWithWarnings(compose);
+    assert.deepEqual(warnings, []);
+    const labels = [...source.matchAll(/^(\w+ -> \w+) "([^"]*)"/gm)].map((m) => `${m[1]}: ${m[2]}`);
+    assert.deepEqual(labels, [
+      "api -> db: healthy",
+      "api -> migrate: completed successfully",
+      "api -> cache: healthy",
+      "api -> events: events",
+      "api -> auth: depends_on",
+      "worker -> db: depends_on",
+      "worker -> cache: cache",
+    ]);
+    assert.match(compileDiagram(source).svg, /completed successfully/);
+  });
+
+  it("CLI import --strict accepts mapped conditions and refuses unknown ones", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wirepulse-condition-"));
+    const run = (condition: string) => {
+      const file = path.join(dir, "compose.yaml");
+      fs.writeFileSync(
+        file,
+        `services:\n  api:\n    image: node\n    depends_on:\n      db: { condition: ${condition} }\n  db:\n    image: postgres\n`
+      );
+      return spawnSync(process.execPath, [path.resolve("dist/cli.js"), "import", file, "-o", path.join(dir, "out.wp"), "--strict"], { encoding: "utf8" });
+    };
+    try {
+      assert.equal(run("service_healthy").status, 0);
+      const refused = run("service_ready");
+      assert.equal(refused.status, 1);
+      assert.match(refused.stderr, /5.*`condition`/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("warns on inline depends_on options that the diagram cannot show", () => {
     const yaml = `
 services:
   api:
     image: node:22
     depends_on:
-      db: { condition: service_healthy }
+      db: { condition: service_healthy, restart: true }
   db:
     image: postgres:16
 `;
     const { warnings } = convertComposeWithWarnings(yaml);
-    assert.ok(warnings.some((w) => w.line === 6 && /Inline `depends_on` options for `db`/.test(w.message)));
+    assert.ok(warnings.some((w) => w.line === 6 && /`depends_on` option `restart`/.test(w.message)));
   });
 
   it("detects root package.json and workspaces past the 600-entry tree slice", async () => {

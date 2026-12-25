@@ -7,6 +7,8 @@ export interface StudioHtmlOptions {
   fileName?: string;
   canSaveToDisk: boolean;
   version: string;
+  /** Per-session secret sent with every POST /api/* request (server mode only). */
+  apiToken?: string;
   /** "server" calls /api/* on local Node server; "static" imports ./app/browser-core.js directly in browser (GitHub Pages). */
   mode?: "server" | "static";
   moduleImportPath?: string;
@@ -44,6 +46,7 @@ export function buildStudioHtml(opts: StudioHtmlOptions): string {
     fileName: opts.fileName ?? null,
     canSaveToDisk: opts.canSaveToDisk,
     version: opts.version,
+    apiToken: opts.apiToken ?? null,
     templates: TEMPLATES,
     themes: THEME_NAMES,
     icons: ICON_NAMES,
@@ -90,10 +93,13 @@ export function buildStudioHtml(opts: StudioHtmlOptions): string {
     async function apiAnalyzeRepo(repoInput) {
       return await WP.analyzeGitHubRepo(repoInput);
     }`
-      : `async function apiRender(payload) {
+      : `function apiHeaders() {
+      return { 'Content-Type': 'application/json', 'X-Wirepulse-Token': BOOT.apiToken };
+    }
+    async function apiRender(payload) {
       const res = await fetch('/api/render', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders(),
         body: JSON.stringify(payload),
       });
       return await res.json();
@@ -101,7 +107,7 @@ export function buildStudioHtml(opts: StudioHtmlOptions): string {
     async function apiMoveNode(payload) {
       const res = await fetch('/api/move-node', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders(),
         body: JSON.stringify(payload),
       });
       return await res.json();
@@ -109,7 +115,7 @@ export function buildStudioHtml(opts: StudioHtmlOptions): string {
     async function apiImportMermaid(mermaidText) {
       const res = await fetch('/api/import-mermaid', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders(),
         body: JSON.stringify({ mermaid: mermaidText }),
       });
       return await res.json();
@@ -117,7 +123,7 @@ export function buildStudioHtml(opts: StudioHtmlOptions): string {
     async function apiAnalyzeRepo(repoInput) {
       const res = await fetch('/api/analyze-repo', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders(),
         body: JSON.stringify({ repo: repoInput }),
       });
       const data = await res.json();
@@ -706,7 +712,6 @@ export function buildStudioHtml(opts: StudioHtmlOptions): string {
       <input id="repo-input" class="repo-input" type="text" placeholder="e.g. Rynia/wirepulse or https://github.com/expressjs/express" value="Rynia/wirepulse" />
       <div class="quick-bar">
         <button type="button" class="quick-btn repo-sample" data-repo="Rynia/wirepulse">Rynia/wirepulse</button>
-        <button type="button" class="quick-btn repo-sample" data-repo="Rynia/KALANLA">Rynia/KALANLA</button>
         <button type="button" class="quick-btn repo-sample" data-repo="expressjs/express">expressjs/express</button>
       </div>
       <div id="repo-error" class="repo-error"></div>
@@ -1215,7 +1220,7 @@ export function buildStudioHtml(opts: StudioHtmlOptions): string {
       if (!BOOT.canSaveToDisk) return;
       const res = await fetch('/api/save', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders(),
         body: JSON.stringify({ source: editor.value, svg: currentSvg }),
       });
       if (res.ok) {

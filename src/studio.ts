@@ -1,5 +1,7 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { convertMermaidWithWarnings } from "./mermaid.js";
 import { parseDiagram, updateNodeGridInSource } from "./parser.js";
@@ -44,6 +46,35 @@ function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown
   });
 }
 
+const TOKEN_HEADER = "x-wirepulse-token";
+
+/** `Host` header values that name this Studio. Anything else may be a DNS-rebinding page. */
+function allowedHostHeaders(host: string, port: number): Set<string> {
+  const names = ["localhost", "127.0.0.1", "[::1]"];
+  if (host !== "0.0.0.0" && host !== "::") {
+    names.push(host.includes(":") ? `[${host}]` : host.toLowerCase());
+  }
+  // Browsers omit the default HTTP port from both Host and Origin.
+  return new Set(names.flatMap((n) => (port === 80 ? [n, `${n}:80`] : [`${n}:${port}`])));
+}
+
+/** Returns why a POST /api/* request must be refused, or undefined if it came from the Studio page. */
+function rejectionReason(req: http.IncomingMessage, token: Buffer): string | undefined {
+  const { origin } = req.headers;
+  if (origin !== undefined && origin !== `http://${req.headers.host?.toLowerCase()}`) {
+    return "Cross-origin request refused.";
+  }
+  const mediaType = (req.headers["content-type"] ?? "").split(";")[0].trim().toLowerCase();
+  if (mediaType !== "application/json") {
+    return "Content-Type must be application/json.";
+  }
+  const given = Buffer.from(String(req.headers[TOKEN_HEADER] ?? ""));
+  if (given.length !== token.length || !crypto.timingSafeEqual(given, token)) {
+    return "Missing or invalid session token. Reload the Studio page.";
+  }
+  return undefined;
+}
+
 export function startStudioServer(opts: StudioServerOptions): Promise<RunningStudio> {
   const host = opts.host ?? "127.0.0.1";
   const resolvedFile = opts.filePath ? path.resolve(opts.filePath) : undefined;
@@ -52,7 +83,10 @@ export function startStudioServer(opts: StudioServerOptions): Promise<RunningStu
       ? fs.readFileSync(resolvedFile, "utf8")
       : TEMPLATES[0].source;
 
+  const apiToken = crypto.randomBytes(32).toString("hex");
+  const tokenBytes = Buffer.from(apiToken);
   const html = buildStudioHtml({
+    apiToken,
     initialSource,
     fileName: resolvedFile ? path.basename(resolvedFile) : undefined,
     canSaveToDisk: Boolean(resolvedFile),
@@ -60,10 +94,27 @@ export function startStudioServer(opts: StudioServerOptions): Promise<RunningStu
   });
 
   const server = http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url ?? "/", `http://${host}:${opts.port}`);
+    const { port } = server.address() as AddressInfo;
+    if (!allowedHostHeaders(host, port).has(req.headers.host?.toLowerCase() ?? "")) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Unrecognized Host header." }));
+      return;
+    }
+
+    const reqUrl = new URL(req.url ?? "/", "http://localhost");
+
+    if (req.method === "POST" && reqUrl.pathname.startsWith("/api/")) {
+      const reason = rejectionReason(req, tokenBytes);
+      if (reason) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: reason }));
+        return;
+      }
+    }
 
     if (req.method === "GET" && (reqUrl.pathname === "/" || reqUrl.pathname === "/index.html")) {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      // no-store: a cached page would carry the previous session's token.
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       res.end(html);
       return;
     }
@@ -220,7 +271,7 @@ export function startStudioServer(opts: StudioServerOptions): Promise<RunningStu
         addr && typeof addr === "object" ? addr.port : opts.port;
       resolve({
         server,
-        url: `http://${host}:${actualPort}`,
+        url: `http://${host.includes(":") ? `[${host}]` : host}:${actualPort}`,
         close: () =>
           new Promise<void>((resClose) => {
             server.close(() => resClose());
