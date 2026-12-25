@@ -13,6 +13,7 @@ import {
   convertMermaidWithWarnings,
   extractSourceFromSvg,
   generateWirepulseFromSnapshot,
+  getTemplateById,
   handleMcpRequest,
   isDockerComposeSource,
   isMermaidSource,
@@ -323,6 +324,277 @@ b -> c
     assert.ok(g1.x + g1.width > nodeA.x + nodeA.width);
   });
 
+
+  // The generated paths use integer pairs in M/L/C commands. Cubic control
+  // points are included: their convex hull bounds the whole animated path.
+  function pathPoints(pathD: string): [number, number][] {
+    const values = pathD.match(/-?\d+(?:\.\d+)?/g)!.map(Number);
+    const points: [number, number][] = [];
+    for (let i = 0; i < values.length; i += 2) points.push([values[i], values[i + 1]]);
+    return points;
+  }
+
+  function labelBox(edge: ReturnType<typeof layoutDiagram>["edges"][number]) {
+    const halfWidth = Math.max(44, Math.ceil(edge.edge.label!.length * 6.4) + 16) / 2;
+    return {
+      left: edge.labelX - halfWidth,
+      right: edge.labelX + halfWidth,
+      top: edge.labelY - 10,
+      bottom: edge.labelY + 10,
+    };
+  }
+
+  function assertContained(layout: ReturnType<typeof layoutDiagram>) {
+    for (const edge of layout.edges) {
+      const points = pathPoints(edge.pathD);
+      assert.deepEqual(pathPoints(edge.reversePathD), points.slice().reverse());
+      for (const [x, y] of points) {
+        assert.ok(x >= 0 && x <= layout.width, `path x=${x} outside canvas`);
+        assert.ok(y >= layout.headerHeight && y <= layout.height, `path y=${y} outside canvas`);
+      }
+      if (edge.edge.label) {
+        const box = labelBox(edge);
+        assert.ok(box.left >= 0 && box.right <= layout.width, "label outside canvas horizontally");
+        assert.ok(box.top >= layout.headerHeight && box.bottom <= layout.height, "label outside canvas vertically");
+      }
+    }
+  }
+
+  for (const direction of ["LR", "TB"]) {
+    for (const curve of ["smooth", "ortho", "straight"]) {
+      it(`routes ${direction} ${curve} self-loops outside the node with readable labels`, () => {
+        const { spec, errors } = parseDiagram(`
+title: Retry loop
+direction: ${direction}
+node a "A"
+a <-> a "${"long retry ".repeat(12).trim()}" curve=${curve} flow=packet
+`);
+        assert.deepEqual(errors, []);
+        const layout = layoutDiagram(spec);
+        const node = layout.nodes[0];
+        const edge = layout.edges[0];
+        const points = pathPoints(edge.pathD);
+        const box = labelBox(edge);
+        assert.notDeepEqual(points[0], points.at(-1));
+        assert.ok(points.length > 2, "a loop needs a path outside the card");
+        if (direction === "LR") {
+          const bottom = node.y + node.height;
+          assert.ok(points.every(([, y]) => y >= bottom));
+          assert.ok(points.some(([, y]) => y > bottom + 20));
+          assert.ok(box.top > bottom);
+        } else {
+          const right = node.x + node.width;
+          assert.ok(points.every(([x]) => x >= right));
+          assert.ok(points.some(([x]) => x > right + 20));
+          assert.ok(box.left > right);
+        }
+        assertContained(layout);
+        const svg = renderSvg(spec);
+        assert.ok(svg.includes(`path="${edge.pathD}"`), "forward animation uses the loop");
+        assert.ok(svg.includes(`path="${edge.reversePathD}"`), "reverse animation uses the loop");
+        assert.equal(validateSvg(svg).githubSafe, true);
+      });
+
+      it(`separates ${direction} ${curve} reciprocal paths and labels`, () => {
+        const { spec, errors } = parseDiagram(`
+title: Request and response
+direction: ${direction}
+node a "A"
+node b "B"
+a -> b "request with a longer label" curve=${curve} flow=packet
+b -> a "response label" curve=${curve} flow=packet
+`);
+        assert.deepEqual(errors, []);
+        const layout = layoutDiagram(spec);
+        const [forward, reverse] = layout.edges;
+        assert.notEqual(forward.pathD, reverse.reversePathD);
+        assert.notDeepEqual([forward.startX, forward.startY], [reverse.endX, reverse.endY]);
+        assert.notDeepEqual([forward.endX, forward.endY], [reverse.startX, reverse.startY]);
+        const a = labelBox(forward);
+        const b = labelBox(reverse);
+        assert.ok(a.right < b.left || b.right < a.left || a.bottom < b.top || b.bottom < a.top,
+          "reciprocal label rectangles overlap");
+        for (const box of [a, b]) {
+          for (const node of layout.nodes) {
+            assert.ok(box.right < node.x || box.left > node.x + node.width ||
+              box.bottom < node.y || box.top > node.y + node.height,
+              "reciprocal label hidden under a node");
+          }
+        }
+        assertContained(layout);
+        const svg = renderSvg(spec);
+        assert.ok(svg.includes(`path="${forward.pathD}"`));
+        assert.ok(svg.includes(`path="${reverse.pathD}"`));
+        assert.equal(validateSvg(svg).githubSafe, true);
+      });
+    }
+  }
+
+
+  for (const direction of ["LR", "TB"]) {
+    for (const curve of ["smooth", "ortho", "straight"]) {
+      it(`staggers ${direction} ${curve} labels on parallel reciprocal edges`, () => {
+        const { spec, errors } = parseDiagram(`
+title: Parallel requests
+direction: ${direction}
+node a "A"
+node b "B"
+a -> b "one" curve=${curve}
+a -> b "two" curve=${curve}
+b -> a "three" curve=${curve}
+`);
+        assert.deepEqual(errors, []);
+        const layout = layoutDiagram(spec);
+        const [one, two] = layout.edges;
+        assert.notEqual(one.pathD, two.pathD, "parallel paths overlap");
+        assert.ok(Math.abs(one.labelY - two.labelY) >= 22,
+          `label separation is only ${Math.abs(one.labelY - two.labelY)}px`);
+        const boxes = layout.edges.map(labelBox);
+        if (direction === "TB") {
+          for (const [i, edge] of layout.edges.entries()) {
+            const pathX = (edge.startX + edge.endX) / 2;
+            assert.ok(boxes[i].left <= pathX && pathX <= boxes[i].right,
+              "vertical label moved away from its path");
+          }
+        }
+        for (let i = 0; i < boxes.length; i++) {
+          for (const other of boxes.slice(i + 1)) {
+            const box = boxes[i];
+            assert.ok(box.right + 2 <= other.left || other.right + 2 <= box.left ||
+              box.bottom + 2 <= other.top || other.bottom + 2 <= box.top,
+              "parallel reciprocal label rectangles overlap");
+          }
+          for (const node of layout.nodes) {
+            const box = boxes[i];
+            assert.ok(box.right < node.x || box.left > node.x + node.width ||
+              box.bottom < node.y || box.top > node.y + node.height, "label hidden under a node");
+          }
+        }
+        assertContained(layout);
+        assert.equal(validateSvg(renderSvg(spec)).githubSafe, true);
+      });
+    }
+
+    it(`reserves bounds for more parallel labels in both directions in ${direction}`, () => {
+      const { spec, errors } = parseDiagram(`
+title: Several parallel requests
+direction: ${direction}
+node a "A"
+node b "B"
+a -> b "first long request label" curve=ortho
+b -> a "response" curve=smooth
+a -> b "second" curve=straight
+a -> b "third much longer request label" curve=smooth
+b -> a "additional long response" curve=ortho
+`);
+      assert.deepEqual(errors, []);
+      const layout = layoutDiagram(spec);
+      const boxes = layout.edges.map(labelBox);
+      for (let i = 0; i < boxes.length; i++) {
+        if (direction === "TB") {
+          const edge = layout.edges[i];
+          const pathX = (edge.startX + edge.endX) / 2;
+          assert.ok(boxes[i].left <= pathX && pathX <= boxes[i].right,
+            "vertical label moved away from its path");
+        }
+        for (const other of boxes.slice(i + 1)) {
+          const box = boxes[i];
+          assert.ok(box.right + 2 <= other.left || other.right + 2 <= box.left ||
+            box.bottom + 2 <= other.top || other.bottom + 2 <= box.top,
+            "parallel reciprocal label rectangles overlap");
+        }
+      }
+      assertContained(layout);
+      assert.equal(validateSvg(renderSvg(spec)).githubSafe, true);
+    });
+  }
+
+  it("stacks reciprocal labels sideways when pinned vertical cards have little gap", () => {
+    const { spec, errors } = parseDiagram(`
+title: Pinned parallel edges
+direction: TB
+node a "A" x=48 y=108
+node b "B" x=48 y=214
+a -> b "one"
+a -> b "two"
+a -> b "three"
+b -> a "four"
+`);
+    assert.deepEqual(errors, []);
+    const layout = layoutDiagram(spec);
+    assert.equal(layout.nodes[1].y - layout.nodes[0].y, 106, "pinned spacing changed");
+    const boxes = layout.edges.map(labelBox);
+    for (let i = 0; i < boxes.length; i++) {
+      for (const other of boxes.slice(i + 1)) {
+        const box = boxes[i];
+        assert.ok(box.right + 2 <= other.left || other.right + 2 <= box.left ||
+          box.bottom + 2 <= other.top || other.bottom + 2 <= box.top,
+          "parallel reciprocal label rectangles overlap");
+      }
+    }
+    assertContained(layout);
+  });
+
+  it("sets separate orthogonal middle bends for diagonal reciprocal edges", () => {
+    for (const direction of ["LR", "TB"]) {
+      const positions = direction === "LR" ? "x=480 y=210" : "x=130 y=380";
+      const { spec, errors } = parseDiagram(`
+title: Diagonal
+direction: ${direction}
+node a "A" x=48 y=108
+node b "B" ${positions}
+a -> b "request" curve=ortho
+b -> a "response" curve=ortho
+`);
+      assert.deepEqual(errors, []);
+      const layout = layoutDiagram(spec);
+      const [a, b] = layout.edges.map((e) => pathPoints(e.pathD));
+      const axis = direction === "LR" ? 0 : 1;
+      assert.notEqual(a[1][axis], b[1][axis], "overlapping middle bend");
+      assert.equal(a[1][axis], a[2][axis]);
+      assert.equal(b[1][axis], b[2][axis]);
+      assertContained(layout);
+    }
+  });
+
+  it("leaves room for multiple self-loop labels before another automatic cross-axis slot", () => {
+    for (const direction of ["LR", "TB"]) {
+      const { spec, errors } = parseDiagram(`
+title: Nested loops
+direction: ${direction}
+node a "A"
+node b "B"
+a -> a "first retry" curve=smooth
+a -> a "second retry" curve=ortho
+`);
+      assert.deepEqual(errors, []);
+      const layout = layoutDiagram(spec);
+      const [first, second] = layout.edges.map(labelBox);
+      const neighbor = layout.nodes[1];
+      if (direction === "LR") {
+        assert.ok(first.bottom < second.top);
+        assert.ok(second.bottom < neighbor.y);
+      } else {
+        assert.ok(first.right < second.left);
+        assert.ok(second.right < neighbor.x);
+      }
+      assertContained(layout);
+    }
+  });
+
+  it("keeps ordinary edges and isolated bidirectional arrows on the existing route", () => {
+    const { spec } = parseDiagram(`
+node a "A"
+node b "B"
+a <-> b "request" curve=smooth
+`);
+    const { width, height, edges: [edge] } = layoutDiagram(spec);
+    assert.deepEqual([width, height], [616, 284]);
+    assert.equal(edge.pathD, "M 252 74 C 304 74, 312 74, 364 74");
+    assert.equal(edge.reversePathD, "M 364 74 C 312 74, 304 74, 252 74");
+    assert.deepEqual([edge.labelX, edge.labelY], [308, 74]);
+  });
+
   it("supports top-to-bottom (TB) layout direction", () => {
     const { spec } = parseDiagram(`
 direction: TB
@@ -341,6 +613,16 @@ mid -> bot
 });
 
 describe("renderSvg & validateSvg", () => {
+  it("routes the original question and retrieved context to the RAG model before streaming", () => {
+    const rag = getTemplateById("rag");
+    assert.ok(rag);
+    const { spec } = parseDiagram(rag.source);
+    const inputs = spec.edges.filter((edge) => edge.to === "llm").map((edge) => edge.from);
+    assert.deepEqual(inputs.sort(), ["api", "retrieve"]);
+    assert.ok(spec.edges.some((edge) => edge.from === "llm" && edge.to === "stream"));
+    assert.ok(spec.edges.some((edge) => edge.from === "stream" && edge.to === "client"));
+  });
+
   it("compiles all built-in templates into GitHub-CSP-safe zero-JS animated SVGs", () => {
     for (const tpl of TEMPLATES) {
       const { svg, errors, validation } = compileDiagram(tpl.source);
@@ -783,6 +1065,77 @@ describe("Self-contained SVGs & MCP server (v0.4.0)", () => {
     assert.equal(missingResult.isError, true);
     assert.ok(missingResult.content[0].text.includes("does-not-exist"));
     assert.ok(missingResult.content[0].text.includes(TEMPLATES[0].id));
+  });
+
+  it("reports tool IO errors with request id, returns -32700 only for bad JSON, -32600 for non-requests, and keeps serving", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wp-mcp-io-"));
+    try {
+      const input = [
+        "{bad json",
+        "null",
+        "42",
+        "{}",
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: { name: "compile_diagram", arguments: { source: "a -> b", outPath: tmpDir } },
+        }),
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 8,
+          method: "tools/call",
+          params: { name: "extract_source", arguments: { filePath: tmpDir } },
+        }),
+        JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }),
+      ].join("\n") + "\n";
+
+      const cliPath = path.resolve("dist", "cli.js");
+      const proc = spawnSync(process.execPath, [cliPath, "mcp"], {
+        input,
+        encoding: "utf8",
+      });
+      assert.equal(proc.status, 0, proc.stderr);
+
+      const responses = proc.stdout
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => JSON.parse(line) as {
+          id: number | null;
+          error?: { code: number; message: string };
+          result?: { isError?: boolean; content?: Array<{ text: string }>; tools?: Array<{ name: string }> };
+        });
+
+      assert.equal(responses.length, 7);
+
+      // Malformed JSON -> -32700 Parse error
+      assert.equal(responses[0].id, null);
+      assert.equal(responses[0].error?.code, -32700);
+
+      // Valid JSON that is not a request object -> -32600 Invalid Request
+      for (const idx of [1, 2, 3]) {
+        assert.equal(responses[idx].id, null);
+        assert.equal(responses[idx].error?.code, -32600);
+      }
+
+      // compile_diagram write failure (outPath is a directory) -> isError with id 7
+      assert.equal(responses[4].id, 7);
+      assert.equal(responses[4].error, undefined);
+      assert.equal(responses[4].result?.isError, true);
+      assert.match(responses[4].result?.content?.[0].text ?? "", /Error:/);
+
+      // extract_source read failure (filePath is a directory) -> isError with id 8
+      assert.equal(responses[5].id, 8);
+      assert.equal(responses[5].error, undefined);
+      assert.equal(responses[5].result?.isError, true);
+      assert.match(responses[5].result?.content?.[0].text ?? "", /Error:/);
+
+      // Server continues handling requests after all failures
+      assert.equal(responses[6].id, 9);
+      assert.ok((responses[6].result?.tools?.length ?? 0) > 0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 
